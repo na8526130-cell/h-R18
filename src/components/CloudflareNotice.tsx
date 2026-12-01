@@ -1,4 +1,4 @@
-import { AlertTriangle, Code2, Settings } from 'lucide-react';
+import { AlertTriangle, Settings } from 'lucide-react';
 import type { ActiveTab } from '../types';
 
 interface CloudflareNoticeProps {
@@ -25,17 +25,9 @@ export function CloudflareNotice({ message, targetUrl, onNavigate }: CloudflareN
 
       <div className="border-t border-zinc-800/80 pt-4 space-y-3">
         <p className="text-xs text-zinc-400">
-          以下のいずれかの方法で、ジャンル一覧の閲覧・動画抽出・HLS視聴を行えます。
+          接続設定から FlareSolverr やカスタム User-Agent を設定できます。
         </p>
         <div className="flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            onClick={() => onNavigate('extract')}
-            className="inline-flex items-center gap-2 rounded-lg bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-500 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Code2 className="w-4 h-4" />
-            ブラウザのHTMLソースから抽出
-          </button>
           <button
             type="button"
             onClick={() => onNavigate('settings')}

@@ -1,25 +1,24 @@
 import {
   Check,
-  ChevronLeft,
-  ChevronRight,
-  Code2,
   Download,
   ExternalLink,
-  Film,
-  FolderSearch,
   ListChecks,
   Loader2,
   Play,
-  RefreshCw,
-  Search,
-  SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
+import { AgeGate } from './components/AgeGate';
 import { CloudflareNotice } from './components/CloudflareNotice';
 import { DownloadsView } from './components/DownloadsView';
 import { HlsPlayer } from './components/HlsPlayer';
+import { MangaReader } from './components/MangaReader';
+import { NovelReader } from './components/NovelReader';
+import { PortalView } from './components/PortalView';
+import { SiteBrowserView } from './components/SiteBrowserView';
+import { StudyPortal } from './components/StudyPortal';
+import { TermsGate } from './components/TermsGate';
 import { useDownloadManager } from './hooks/useDownloadManager';
 import type {
   ActiveTab,
@@ -27,107 +26,195 @@ import type {
   DownloadHistoryItem,
   ExtractedVideoDetail,
   GenreItem,
+  MangaCardItem,
+  MangaDetail,
+  NovelCardItem,
+  NovelDetail,
   PaginationInfo,
+  SiteId,
+  SourceSite,
   VideoCardItem,
 } from './types';
+import { buildApiUrl, DEFAULT_WORKER_API_BASE } from './utils/apiBase';
 
-const SORT_OPTIONS = [
-  { value: '', label: '標準 / 新着' },
-  { value: 'released_at', label: '配信日順' },
-  { value: 'today_views', label: '今日の人気' },
-  { value: 'weekly_views', label: '週間人気' },
-  { value: 'monthly_views', label: '月間人気' },
-  { value: 'saved', label: 'お気に入り数' },
-];
+const AGE_STORAGE_KEY = 'streamlens_age_verified_v1';
+const TERMS_STORAGE_KEY = 'streamlens_terms_accepted_v1';
 
-const SAFE_BASE64_IMAGE_RE =
-  /^data:image\/(jpeg|jpg|png|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/i;
+const EMPTY_PAGINATION: PaginationInfo = {
+  currentPage: 1,
+  hasNext: false,
+  hasPrev: false,
+};
 
-function resolveThumbnailSrc(src: string): string {
-  if (!src) return '';
-  if (SAFE_BASE64_IMAGE_RE.test(src)) return src;
-  if (src.startsWith('https://') || src.startsWith('http://')) {
-    return `/api/image-proxy?url=${encodeURIComponent(src)}`;
+function readSessionFlag(key: string): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.sessionStorage.getItem(key) === 'true';
+  } catch {
+    return false;
   }
-  return '';
-}
-
-function VideoThumbnail({
-  src,
-  alt,
-  code,
-}: {
-  src: string;
-  alt: string;
-  code: string;
-}) {
-  const [failed, setFailed] = useState(false);
-  const resolvedSrc = resolveThumbnailSrc(src);
-
-  if (!resolvedSrc || failed) {
-    return (
-      <div className="aspect-video w-full rounded-lg bg-[#16161C] border border-zinc-800/80 flex flex-col items-center justify-center p-4 text-center">
-        <Film className="w-7 h-7 text-zinc-600 mb-2" />
-        <span className="text-xs font-mono text-zinc-400">{code}</span>
-      </div>
-    );
-  }
-
-  return (
-    <div className="aspect-video w-full overflow-hidden rounded-lg bg-[#121216] border border-zinc-800/80">
-      <img
-        src={resolvedSrc}
-        alt={alt}
-        loading="lazy"
-        referrerPolicy="no-referrer"
-        onError={() => setFailed(true)}
-        className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
-      />
-    </div>
-  );
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('genres');
+  // Authentication session token strictly held in React memory (cleared on reload)
+  const [authToken, setAuthToken] = useState('');
+
+  const [ageVerified, setAgeVerified] = useState<boolean>(() =>
+    readSessionFlag(AGE_STORAGE_KEY),
+  );
+  const [termsAccepted, setTermsAccepted] = useState<boolean>(() =>
+    readSessionFlag(TERMS_STORAGE_KEY),
+  );
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('portal');
+  const [activeSite, setActiveSite] = useState<SiteId>('missav');
 
   // Connection settings held strictly in React state (no localStorage credentials)
   const [config, setConfig] = useState<ConnectionConfig>({
+    apiBaseUrl: DEFAULT_WORKER_API_BASE,
     flareSolverrUrl: '',
     userAgent: '',
   });
   const [serverHasSolver, setServerHasSolver] = useState(false);
 
-  // Genres state
-  const [genres, setGenres] = useState<GenreItem[]>([]);
-  const [genreFilter, setGenreFilter] = useState('');
-  const [selectedGenre, setSelectedGenre] = useState<GenreItem | null>(null);
-  const [genreVideos, setGenreVideos] = useState<VideoCardItem[]>([]);
-  const [genrePagination, setGenrePagination] = useState<PaginationInfo>({
-    currentPage: 1,
+  // MissAV state
+  const [missavLoaded, setMissavLoaded] = useState(false);
+  const [missavGenres, setMissavGenres] = useState<GenreItem[]>([]);
+  const [missavSelectedGenre, setMissavSelectedGenre] = useState<GenreItem | null>(null);
+  const [missavVideos, setMissavVideos] = useState<VideoCardItem[]>([]);
+  const [missavPagination, setMissavPagination] = useState<PaginationInfo>({
+    currentPage: 2,
     hasNext: false,
-    hasPrev: false,
+    hasPrev: true,
   });
-  const [genreSort, setGenreSort] = useState('');
-  const [loadingGenres, setLoadingGenres] = useState(false);
-  const [loadingGenreVideos, setLoadingGenreVideos] = useState(false);
+  const [missavSort, setMissavSort] = useState('');
+  const [missavQuery, setMissavQuery] = useState('');
+  const [loadingMissav, setLoadingMissav] = useState(false);
 
-  // Search state
-  const [searchInput, setSearchInput] = useState('');
-  const [activeQuery, setActiveQuery] = useState('');
-  const [searchSort, setSearchSort] = useState('');
-  const [searchVideos, setSearchVideos] = useState<VideoCardItem[]>([]);
-  const [searchPagination, setSearchPagination] = useState<PaginationInfo>({
-    currentPage: 1,
-    hasNext: false,
-    hasPrev: false,
-  });
-  const [loadingSearch, setLoadingSearch] = useState(false);
+  // njavtv state
+  const [njavLoaded, setNjavLoaded] = useState(false);
+  const [njavGenres, setNjavGenres] = useState<GenreItem[]>([]);
+  const [njavSelectedGenre, setNjavSelectedGenre] = useState<GenreItem | null>(null);
+  const [njavVideos, setNjavVideos] = useState<VideoCardItem[]>([]);
+  const [njavPagination, setNjavPagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [njavSort, setNjavSort] = useState('');
+  const [njavQuery, setNjavQuery] = useState('');
+  const [loadingNjavGenres, setLoadingNjavGenres] = useState(false);
+  const [loadingNjavVideos, setLoadingNjavVideos] = useState(false);
 
-  // Extract state
-  const [extractUrlInput, setExtractUrlInput] = useState('');
-  const [extractHtmlInput, setExtractHtmlInput] = useState('');
-  const [loadingExtract, setLoadingExtract] = useState(false);
-  const [extractNotice, setExtractNotice] = useState('');
+  // XVideos state
+  const [xvideosLoaded, setXvideosLoaded] = useState(false);
+  const [xvideosQuery, setXvideosQuery] = useState('');
+  const [xvideosVideos, setXvideosVideos] = useState<VideoCardItem[]>([]);
+  const [xvideosPagination, setXvideosPagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [loadingXvideos, setLoadingXvideos] = useState(false);
+
+  // Jable.tv state
+  const [jableLoaded, setJableLoaded] = useState(false);
+  const [jableQuery, setJableQuery] = useState('');
+  const [jableVideos, setJableVideos] = useState<VideoCardItem[]>([]);
+  const [jablePagination, setJablePagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [loadingJable, setLoadingJable] = useState(false);
+
+  // XSZ-AV state
+  const [xszavLoaded, setXszavLoaded] = useState(false);
+  const [xszavQuery, setXszavQuery] = useState('');
+  const [xszavVideos, setXszavVideos] = useState<VideoCardItem[]>([]);
+  const [xszavPagination, setXszavPagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [loadingXszav, setLoadingXszav] = useState(false);
+
+  // Twrank state
+  const [twrankLoaded, setTwrankLoaded] = useState(false);
+  const [twrankPeriod, setTwrankPeriod] = useState('daily');
+  const [twrankVideos, setTwrankVideos] = useState<VideoCardItem[]>([]);
+  const [twrankPagination, setTwrankPagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [loadingTwrank, setLoadingTwrank] = useState(false);
+
+  // Pornhub state
+  const [pornhubLoaded, setPornhubLoaded] = useState(false);
+  const [pornhubSort, setPornhubSort] = useState('');
+  const [pornhubQuery, setPornhubQuery] = useState('');
+  const [pornhubVideos, setPornhubVideos] = useState<VideoCardItem[]>([]);
+  const [pornhubPagination, setPornhubPagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [loadingPornhub, setLoadingPornhub] = useState(false);
+
+  // momon-ga state
+  const [momongaLoaded, setMomongaLoaded] = useState(false);
+  const [momongaCategory, setMomongaCategory] = useState('chin');
+  const [momongaQuery, setMomongaQuery] = useState('');
+  const [momongaItems, setMomongaItems] = useState<MangaCardItem[]>([]);
+  const [momongaPagination, setMomongaPagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [loadingMomonga, setLoadingMomonga] = useState(false);
+
+  // Hitomi.la state
+  const [hitomiLoaded, setHitomiLoaded] = useState(false);
+  const [hitomiCategory, setHitomiCategory] = useState('index');
+  const [hitomiQuery, setHitomiQuery] = useState('');
+  const [hitomiItems, setHitomiItems] = useState<MangaCardItem[]>([]);
+  const [hitomiPagination, setHitomiPagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [loadingHitomi, setLoadingHitomi] = useState(false);
+
+  // NukiBooks state
+  const [nukibooksLoaded, setNukibooksLoaded] = useState(false);
+  const [nukibooksCategory, setNukibooksCategory] = useState('');
+  const [nukibooksType, setNukibooksType] = useState('');
+  const [nukibooksQuery, setNukibooksQuery] = useState('');
+  const [nukibooksItems, setNukibooksItems] = useState<MangaCardItem[]>([]);
+  const [nukibooksPagination, setNukibooksPagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [loadingNukibooks, setLoadingNukibooks] = useState(false);
+
+  // pashalism state
+  const [pashalismLoaded, setPashalismLoaded] = useState(false);
+  const [pashalismCategory, setPashalismCategory] = useState('');
+  const [pashalismQuery, setPashalismQuery] = useState('');
+  const [pashalismItems, setPashalismItems] = useState<MangaCardItem[]>([]);
+  const [pashalismPagination, setPashalismPagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [loadingPashalism, setLoadingPashalism] = useState(false);
+
+  // eropuru state
+  const [eropuruLoaded, setEropuruLoaded] = useState(false);
+  const [eropuruPath, setEropuruPath] = useState('/');
+  const [eropuruTitle, setEropuruTitle] = useState('');
+  const [eropuruSort, setEropuruSort] = useState('');
+  const [eropuruCollections, setEropuruCollections] = useState<MangaCardItem[]>([]);
+  const [eropuruItems, setEropuruItems] = useState<MangaCardItem[]>([]);
+  const [eropuruPagination, setEropuruPagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [loadingEropuru, setLoadingEropuru] = useState(false);
+
+  // nijigazo state (hybrid video or gallery)
+  const [nijigazoLoaded, setNijigazoLoaded] = useState(false);
+  const [nijigazoQuery, setNijigazoQuery] = useState('');
+  const [nijigazoItems, setNijigazoItems] = useState<MangaCardItem[]>([]);
+  const [nijigazoPagination, setNijigazoPagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [loadingNijigazo, setLoadingNijigazo] = useState(false);
+
+  // h-ken.net/txt state
+  const [hkenLoaded, setHkenLoaded] = useState(false);
+  const [hkenMode, setHkenMode] = useState('new');
+  const [hkenQuery, setHkenQuery] = useState('');
+  const [hkenItems, setHkenItems] = useState<NovelCardItem[]>([]);
+  const [hkenPagination, setHkenPagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [loadingHken, setLoadingHken] = useState(false);
+
+  // min-h.com state
+  const [minhLoaded, setMinhLoaded] = useState(false);
+  const [minhCategory, setMinhCategory] = useState('');
+  const [minhQuery, setMinhQuery] = useState('');
+  const [minhItems, setMinhItems] = useState<NovelCardItem[]>([]);
+  const [minhPagination, setMinhPagination] = useState<PaginationInfo>(EMPTY_PAGINATION);
+  const [loadingMinh, setLoadingMinh] = useState(false);
+
+  // Shared Base64 gallery reader state
+  const [lastGallerySite, setLastGallerySite] = useState<
+    'momonga' | 'hitomi' | 'nukibooks' | 'pashalism' | 'eropuru' | 'nijigazo'
+  >('momonga');
+  const [activeManga, setActiveManga] = useState<MangaDetail | null>(null);
+  const [loadingMangaDetail, setLoadingMangaDetail] = useState(false);
+
+  // Shared Novel reader state
+  const [lastNovelSite, setLastNovelSite] = useState<'hken' | 'minh'>('hken');
+  const [activeNovel, setActiveNovel] = useState<NovelDetail | null>(null);
+  const [loadingNovelDetail, setLoadingNovelDetail] = useState(false);
 
   // Player state
   const [activeVideo, setActiveVideo] = useState<ExtractedVideoDetail | null>(null);
@@ -140,6 +227,9 @@ export default function App() {
 
   const buildHeaders = useCallback((): Record<string, string> => {
     const headers: Record<string, string> = {};
+    if (authToken) {
+      headers.Authorization = `Bearer ${authToken}`;
+    }
     if (config.flareSolverrUrl.trim()) {
       headers['x-flaresolverr-url'] = config.flareSolverrUrl.trim();
     }
@@ -147,12 +237,28 @@ export default function App() {
       headers['x-custom-ua'] = config.userAgent.trim();
     }
     return headers;
-  }, [config]);
+  }, [authToken, config.flareSolverrUrl, config.userAgent]);
 
-  const downloadManager = useDownloadManager(buildHeaders);
+  const apiUrl = useCallback(
+    (path: string) => buildApiUrl(path, config.apiBaseUrl),
+    [config.apiBaseUrl],
+  );
+
+  const downloadManager = useDownloadManager(
+    buildHeaders,
+    Boolean(authToken),
+    config.apiBaseUrl,
+  );
 
   useEffect(() => {
-    fetch('/api/health')
+    if (typeof document !== 'undefined') {
+      document.title = authToken ? 'MIST' : '中学・学習サイト';
+    }
+  }, [authToken]);
+
+  useEffect(() => {
+    if (!authToken) return;
+    fetch(apiUrl('/api/health'))
       .then((r) => r.json())
       .then((data: { hasServerFlareSolverr?: boolean }) => {
         setServerHasSolver(Boolean(data.hasServerFlareSolverr));
@@ -160,26 +266,120 @@ export default function App() {
       .catch(() => {
         // Ignore initial health check failure
       });
-  }, []);
+  }, [apiUrl, authToken]);
 
-  const readApiJson = async (res: Response) => {
+  const readApiJson = useCallback(async (res: Response) => {
+    if (res.status === 401) {
+      setAuthToken('');
+      throw new Error('認証セッションが無効になりました。再度ログインしてください。');
+    }
     const rawText = await res.text();
     try {
       return JSON.parse(rawText);
     } catch {
       throw new Error(`HTTP ${res.status}: サーバー応答を解析できませんでした`);
     }
+  }, []);
+
+  const handleConfirmAge = () => {
+    setAgeVerified(true);
+    try {
+      window.sessionStorage.setItem(AGE_STORAGE_KEY, 'true');
+    } catch {
+      // Ignore storage error
+    }
   };
 
-  const loadGenres = useCallback(async () => {
-    setLoadingGenres(true);
+  const handleAcceptTerms = () => {
+    setTermsAccepted(true);
+    try {
+      window.sessionStorage.setItem(TERMS_STORAGE_KEY, 'true');
+    } catch {
+      // Ignore storage error
+    }
+  };
+
+  const handleDeclineTerms = () => {
+    setAgeVerified(false);
+    setTermsAccepted(false);
+    try {
+      window.sessionStorage.removeItem(AGE_STORAGE_KEY);
+      window.sessionStorage.removeItem(TERMS_STORAGE_KEY);
+    } catch {
+      // Ignore storage error
+    }
+  };
+
+  // --- Site Loaders ---
+
+  const loadMissav = useCallback(
+    async (opts: {
+      mode?: 'genres' | 'genre' | 'search';
+      genre?: GenreItem | null;
+      q?: string;
+      page?: number;
+      sort?: string;
+    }) => {
+      const mode = opts.mode ?? 'genres';
+      const page = opts.page ?? (mode === 'genres' ? 2 : 1);
+      const sort = opts.sort ?? missavSort;
+      const q = (opts.q ?? '').trim();
+
+      setMissavLoaded(true);
+      setMissavSort(sort);
+      setMissavQuery(mode === 'search' ? q : '');
+      setMissavSelectedGenre(mode === 'genre' ? opts.genre ?? null : null);
+      setLoadingMissav(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ mode, page: String(page) });
+        if (mode === 'genre' && opts.genre?.slug) params.set('slug', opts.genre.slug);
+        if (mode === 'search' && q) params.set('q', q);
+        if (sort) params.set('sort', sort);
+
+        const res = await fetch(apiUrl(`/api/sites/missav/browse?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+
+        if (!res.ok || !data.ok) {
+          if (data.cloudflareBlocked) {
+            setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+          } else {
+            setErrorMessage(data.error || 'MissAV の取得に失敗しました');
+          }
+          return;
+        }
+
+        if (Array.isArray(data.genres) && data.genres.length > 0) {
+          setMissavGenres(data.genres);
+        }
+        setMissavVideos(data.videos ?? []);
+        setMissavPagination(
+          data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'MissAV の通信に失敗しました');
+      } finally {
+        setLoadingMissav(false);
+      }
+    },
+    [apiUrl, buildHeaders, missavSort, readApiJson],
+  );
+
+  const loadNjavGenres = useCallback(async () => {
+    setNjavLoaded(true);
+    setLoadingNjavGenres(true);
     setCfBlock(null);
     setErrorMessage('');
 
     try {
-      const res = await fetch('/api/genres', { headers: buildHeaders() });
+      const res = await fetch(apiUrl('/api/genres?site=njavtv'), {
+        headers: buildHeaders(),
+      });
       const data = await readApiJson(res);
-
       if (!res.ok || !data.ok) {
         if (data.cloudflareBlocked) {
           setCfBlock({ message: data.error, targetUrl: data.targetUrl });
@@ -188,37 +388,32 @@ export default function App() {
         }
         return;
       }
-
-      setGenres(data.genres ?? []);
+      setNjavGenres(data.genres ?? []);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'サーバーとの通信に失敗しました');
     } finally {
-      setLoadingGenres(false);
+      setLoadingNjavGenres(false);
     }
-  }, [buildHeaders]);
+  }, [apiUrl, buildHeaders, readApiJson]);
 
-  useEffect(() => {
-    void loadGenres();
-  }, [loadGenres]);
-
-  const loadGenreVideos = useCallback(
-    async (genre: GenreItem, page = 1, sort = genreSort) => {
-      setSelectedGenre(genre);
-      setLoadingGenreVideos(true);
+  const loadNjavGenreVideos = useCallback(
+    async (genre: GenreItem, page = 1, sort = njavSort) => {
+      setNjavSelectedGenre(genre);
+      setNjavQuery('');
+      setNjavSort(sort);
+      setLoadingNjavVideos(true);
       setCfBlock(null);
       setErrorMessage('');
 
       try {
-        const params = new URLSearchParams();
+        const params = new URLSearchParams({ site: 'njavtv' });
         if (page > 1) params.set('page', String(page));
         if (sort) params.set('sort', sort);
-
         const res = await fetch(
-          `/api/genres/${encodeURIComponent(genre.slug)}?${params.toString()}`,
+          apiUrl(`/api/genres/${encodeURIComponent(genre.slug)}?${params.toString()}`),
           { headers: buildHeaders() },
         );
-        const data = await res.json();
-
+        const data = await readApiJson(res);
         if (!res.ok || !data.ok) {
           if (data.cloudflareBlocked) {
             setCfBlock({ message: data.error, targetUrl: data.targetUrl });
@@ -227,40 +422,45 @@ export default function App() {
           }
           return;
         }
-
-        setGenreVideos(data.videos ?? []);
-        setGenrePagination(
+        setNjavVideos(data.videos ?? []);
+        setNjavPagination(
           data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
         );
-      } catch {
-        setErrorMessage('動画一覧の通信に失敗しました');
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : '動画一覧の通信に失敗しました');
       } finally {
-        setLoadingGenreVideos(false);
+        setLoadingNjavVideos(false);
       }
     },
-    [buildHeaders, genreSort],
+    [apiUrl, buildHeaders, njavSort, readApiJson],
   );
 
-  const runSearch = useCallback(
-    async (query: string, page = 1, sort = searchSort) => {
+  const searchNjav = useCallback(
+    async (query: string, page = 1, sort = njavSort) => {
       const trimmed = query.trim();
-      if (!trimmed) return;
+      if (!trimmed) {
+        setNjavQuery('');
+        setNjavSelectedGenre(null);
+        setNjavVideos([]);
+        return;
+      }
 
-      setActiveQuery(trimmed);
-      setLoadingSearch(true);
+      setNjavSelectedGenre(null);
+      setNjavQuery(trimmed);
+      setNjavSort(sort);
+      setLoadingNjavVideos(true);
       setCfBlock(null);
       setErrorMessage('');
 
       try {
-        const params = new URLSearchParams({ q: trimmed });
+        const params = new URLSearchParams({ q: trimmed, site: 'njavtv' });
         if (page > 1) params.set('page', String(page));
         if (sort) params.set('sort', sort);
 
-        const res = await fetch(`/api/search?${params.toString()}`, {
+        const res = await fetch(apiUrl(`/api/search?${params.toString()}`), {
           headers: buildHeaders(),
         });
-        const data = await res.json();
-
+        const data = await readApiJson(res);
         if (!res.ok || !data.ok) {
           if (data.cloudflareBlocked) {
             setCfBlock({ message: data.error, targetUrl: data.targetUrl });
@@ -269,32 +469,629 @@ export default function App() {
           }
           return;
         }
-
-        setSearchVideos(data.videos ?? []);
-        setSearchPagination(
+        setNjavVideos(data.videos ?? []);
+        setNjavPagination(
           data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
         );
-      } catch {
-        setErrorMessage('検索リクエストの通信に失敗しました');
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : '検索リクエストの通信に失敗しました');
       } finally {
-        setLoadingSearch(false);
+        setLoadingNjavVideos(false);
       }
     },
-    [buildHeaders, searchSort],
+    [apiUrl, buildHeaders, njavSort, readApiJson],
   );
 
-  const openVideoForPlayback = async (video: VideoCardItem) => {
+  const loadXvideos = useCallback(
+    async (opts: { q?: string; page?: number }) => {
+      const q = (opts.q ?? '').trim();
+      const page = opts.page ?? 1;
+      setXvideosLoaded(true);
+      setXvideosQuery(q);
+      setLoadingXvideos(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ page: String(page) });
+        if (q) params.set('q', q);
+        const res = await fetch(apiUrl(`/api/sites/xvideos/list?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data.ok) {
+          if (data.cloudflareBlocked) {
+            setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+          } else {
+            setErrorMessage(data.error || 'XVideos の取得に失敗しました');
+          }
+          return;
+        }
+        setXvideosVideos(data.videos ?? []);
+        setXvideosPagination(
+          data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'XVideos の通信に失敗しました');
+      } finally {
+        setLoadingXvideos(false);
+      }
+    },
+    [apiUrl, buildHeaders, readApiJson],
+  );
+
+  const loadJable = useCallback(
+    async (opts: { q?: string; page?: number }) => {
+      const q = (opts.q ?? '').trim();
+      const page = opts.page ?? 1;
+      setJableLoaded(true);
+      setJableQuery(q);
+      setLoadingJable(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ page: String(page) });
+        if (q) params.set('q', q);
+        const res = await fetch(apiUrl(`/api/sites/jable/list?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data.ok) {
+          if (data.cloudflareBlocked) {
+            setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+          } else {
+            setErrorMessage(data.error || 'Jable.tv の取得に失敗しました');
+          }
+          return;
+        }
+        setJableVideos(data.videos ?? []);
+        setJablePagination(
+          data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Jable.tv の通信に失敗しました');
+      } finally {
+        setLoadingJable(false);
+      }
+    },
+    [apiUrl, buildHeaders, readApiJson],
+  );
+
+  const loadXszav = useCallback(
+    async (opts: { q?: string; page?: number }) => {
+      const q = (opts.q ?? '').trim();
+      const page = opts.page ?? 1;
+      setXszavLoaded(true);
+      setXszavQuery(q);
+      setLoadingXszav(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ page: String(page) });
+        if (q) params.set('q', q);
+        const res = await fetch(apiUrl(`/api/sites/xszav/list?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data.ok) {
+          if (data.cloudflareBlocked) {
+            setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+          } else {
+            setErrorMessage(data.error || 'XSZ-AV の取得に失敗しました');
+          }
+          return;
+        }
+        setXszavVideos(data.videos ?? []);
+        setXszavPagination(
+          data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'XSZ-AV の通信に失敗しました');
+      } finally {
+        setLoadingXszav(false);
+      }
+    },
+    [apiUrl, buildHeaders, readApiJson],
+  );
+
+  const loadTwrank = useCallback(
+    async (period = 'daily', page = 1) => {
+      setTwrankLoaded(true);
+      setTwrankPeriod(period);
+      setLoadingTwrank(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ period, page: String(page) });
+        const res = await fetch(apiUrl(`/api/sites/twrank/list?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data.ok) {
+          if (data.cloudflareBlocked) {
+            setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+          } else {
+            setErrorMessage(data.error || 'Twrank の取得に失敗しました');
+          }
+          return;
+        }
+        setTwrankVideos(data.videos ?? []);
+        setTwrankPagination(
+          data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Twrank の通信に失敗しました');
+      } finally {
+        setLoadingTwrank(false);
+      }
+    },
+    [apiUrl, buildHeaders, readApiJson],
+  );
+
+  const loadPornhub = useCallback(
+    async (opts: { q?: string; sort?: string; page?: number }) => {
+      const q = (opts.q ?? '').trim();
+      const sort = opts.sort ?? '';
+      const page = opts.page ?? 1;
+      setPornhubLoaded(true);
+      setPornhubQuery(q);
+      setPornhubSort(sort);
+      setLoadingPornhub(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ page: String(page) });
+        if (q) params.set('q', q);
+        if (sort) params.set('sort', sort);
+        const res = await fetch(apiUrl(`/api/sites/pornhub/list?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data.ok) {
+          if (data.cloudflareBlocked) {
+            setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+          } else {
+            setErrorMessage(data.error || 'Pornhub の取得に失敗しました');
+          }
+          return;
+        }
+        setPornhubVideos(data.videos ?? []);
+        setPornhubPagination(
+          data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Pornhub の通信に失敗しました');
+      } finally {
+        setLoadingPornhub(false);
+      }
+    },
+    [apiUrl, buildHeaders, readApiJson],
+  );
+
+  const loadMomonga = useCallback(
+    async (opts: { category?: string; q?: string; page?: number }) => {
+      const category = opts.category ?? 'chin';
+      const q = (opts.q ?? '').trim();
+      const page = opts.page ?? 1;
+      setMomongaLoaded(true);
+      setMomongaCategory(category);
+      setMomongaQuery(q);
+      setLoadingMomonga(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ category, page: String(page) });
+        if (q) params.set('q', q);
+        const res = await fetch(apiUrl(`/api/sites/momon-ga/list?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data.ok) {
+          if (data.cloudflareBlocked) {
+            setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+          } else {
+            setErrorMessage(data.error || 'momon-ga の取得に失敗しました');
+          }
+          return;
+        }
+        setMomongaItems(data.items ?? []);
+        setMomongaPagination(
+          data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'momon-ga の通信に失敗しました');
+      } finally {
+        setLoadingMomonga(false);
+      }
+    },
+    [apiUrl, buildHeaders, readApiJson],
+  );
+
+  const loadHitomi = useCallback(
+    async (opts: { category?: string; q?: string; page?: number }) => {
+      const category = opts.category ?? 'index';
+      const q = (opts.q ?? '').trim();
+      const page = opts.page ?? 1;
+      setHitomiLoaded(true);
+      setHitomiCategory(category);
+      setHitomiQuery(q);
+      setLoadingHitomi(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ category, page: String(page) });
+        if (q) params.set('q', q);
+        const res = await fetch(apiUrl(`/api/sites/hitomi/list?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data.ok) {
+          if (data.cloudflareBlocked) {
+            setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+          } else {
+            setErrorMessage(data.error || 'Hitomi.la の取得に失敗しました');
+          }
+          return;
+        }
+        setHitomiItems(data.items ?? []);
+        setHitomiPagination(
+          data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Hitomi.la の通信に失敗しました');
+      } finally {
+        setLoadingHitomi(false);
+      }
+    },
+    [apiUrl, buildHeaders, readApiJson],
+  );
+
+  const loadNukibooks = useCallback(
+    async (opts: { category?: string; type?: string; q?: string; page?: number }) => {
+      const category = opts.category ?? '';
+      const type = opts.type ?? '';
+      const q = (opts.q ?? '').trim();
+      const page = opts.page ?? 1;
+      setNukibooksLoaded(true);
+      setNukibooksCategory(category);
+      setNukibooksType(type);
+      setNukibooksQuery(q);
+      setLoadingNukibooks(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ page: String(page) });
+        if (category) params.set('category', category);
+        if (type) params.set('type', type);
+        if (q) params.set('q', q);
+        const res = await fetch(apiUrl(`/api/sites/nukibooks/list?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data.ok) {
+          if (data.cloudflareBlocked) {
+            setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+          } else {
+            setErrorMessage(data.error || 'NukiBooks の取得に失敗しました');
+          }
+          return;
+        }
+        setNukibooksItems(data.items ?? []);
+        setNukibooksPagination(
+          data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'NukiBooks の通信に失敗しました');
+      } finally {
+        setLoadingNukibooks(false);
+      }
+    },
+    [apiUrl, buildHeaders, readApiJson],
+  );
+
+  const loadPashalism = useCallback(
+    async (opts: { category?: string; q?: string; page?: number }) => {
+      const category = opts.category ?? '';
+      const q = (opts.q ?? '').trim();
+      const page = opts.page ?? 1;
+      setPashalismLoaded(true);
+      setPashalismCategory(category);
+      setPashalismQuery(q);
+      setLoadingPashalism(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ page: String(page) });
+        if (category) params.set('category', category);
+        if (q) params.set('q', q);
+        const res = await fetch(apiUrl(`/api/sites/pashalism/list?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data.ok) {
+          if (data.cloudflareBlocked) {
+            setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+          } else {
+            setErrorMessage(data.error || 'ぱしゃりずむの取得に失敗しました');
+          }
+          return;
+        }
+        setPashalismItems(data.items ?? []);
+        setPashalismPagination(
+          data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error ? err.message : 'ぱしゃりずむの通信に失敗しました',
+        );
+      } finally {
+        setLoadingPashalism(false);
+      }
+    },
+    [apiUrl, buildHeaders, readApiJson],
+  );
+
+  const loadEropuru = useCallback(
+    async (opts: { path?: string; p?: number; s?: string }) => {
+      const path = opts.path ?? '/';
+      const p = opts.p ?? 1;
+      const s = opts.s ?? '';
+      setEropuruLoaded(true);
+      setEropuruPath(path);
+      setEropuruSort(s);
+      setLoadingEropuru(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ path, p: String(p) });
+        if (s) params.set('s', s);
+        const res = await fetch(apiUrl(`/api/sites/eropuru/list?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data.ok) {
+          if (data.cloudflareBlocked) {
+            setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+          } else {
+            setErrorMessage(data.error || 'エロプルの取得に失敗しました');
+          }
+          return;
+        }
+        setEropuruTitle(data.pageTitle ?? '');
+        setEropuruCollections(data.collections ?? []);
+        setEropuruItems(data.items ?? []);
+        setEropuruPagination(
+          data.pagination ?? { currentPage: p, hasNext: false, hasPrev: p > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'エロプルの通信に失敗しました');
+      } finally {
+        setLoadingEropuru(false);
+      }
+    },
+    [apiUrl, buildHeaders, readApiJson],
+  );
+
+  const loadNijigazo = useCallback(
+    async (opts: { q?: string; page?: number }) => {
+      const q = (opts.q ?? '').trim();
+      const page = opts.page ?? 1;
+      setNijigazoLoaded(true);
+      setNijigazoQuery(q);
+      setLoadingNijigazo(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ page: String(page) });
+        if (q) params.set('q', q);
+        const res = await fetch(apiUrl(`/api/sites/nijigazo/list?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data.ok) {
+          if (data.cloudflareBlocked) {
+            setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+          } else {
+            setErrorMessage(data.error || '虹画像の取得に失敗しました');
+          }
+          return;
+        }
+        setNijigazoItems(data.items ?? []);
+        setNijigazoPagination(
+          data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : '虹画像の通信に失敗しました');
+      } finally {
+        setLoadingNijigazo(false);
+      }
+    },
+    [apiUrl, buildHeaders, readApiJson],
+  );
+
+  const loadHken = useCallback(
+    async (opts: { mode?: string; q?: string; page?: number }) => {
+      const mode = opts.mode ?? 'new';
+      const q = (opts.q ?? '').trim();
+      const page = opts.page ?? 1;
+      setHkenLoaded(true);
+      setHkenMode(mode);
+      setHkenQuery(q);
+      setLoadingHken(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ mode, page: String(page) });
+        if (q) params.set('q', q);
+        const res = await fetch(apiUrl(`/api/sites/hken/list?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data.ok) {
+          setErrorMessage(data.error || 'エチケンの取得に失敗しました');
+          return;
+        }
+        setHkenItems(data.items ?? []);
+        setHkenPagination(
+          data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'エチケンの通信に失敗しました');
+      } finally {
+        setLoadingHken(false);
+      }
+    },
+    [apiUrl, buildHeaders, readApiJson],
+  );
+
+  const loadMinh = useCallback(
+    async (opts: { category?: string; q?: string; page?: number }) => {
+      const category = opts.category ?? '';
+      const q = (opts.q ?? '').trim();
+      const page = opts.page ?? 1;
+      setMinhLoaded(true);
+      setMinhCategory(category);
+      setMinhQuery(q);
+      setLoadingMinh(true);
+      setCfBlock(null);
+      setErrorMessage('');
+
+      try {
+        const params = new URLSearchParams({ page: String(page) });
+        if (category) params.set('category', category);
+        if (q) params.set('q', q);
+        const res = await fetch(apiUrl(`/api/sites/minh/list?${params.toString()}`), {
+          headers: buildHeaders(),
+        });
+        const data = await readApiJson(res);
+        if (!res.ok || !data.ok) {
+          if (data.cloudflareBlocked) {
+            setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+          } else {
+            setErrorMessage(data.error || 'min-h.com の取得に失敗しました');
+          }
+          return;
+        }
+        setMinhItems(data.items ?? []);
+        setMinhPagination(
+          data.pagination ?? { currentPage: page, hasNext: false, hasPrev: page > 1 },
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'min-h.com の通信に失敗しました');
+      } finally {
+        setLoadingMinh(false);
+      }
+    },
+    [apiUrl, buildHeaders, readApiJson],
+  );
+
+  const ensureSiteLoaded = useCallback(
+    (site: SiteId) => {
+      if (site === 'missav' && !missavLoaded) {
+        void loadMissav({ mode: 'genres', page: 2 });
+      } else if (site === 'xvideos' && !xvideosLoaded) {
+        void loadXvideos({ page: 1 });
+      } else if (site === 'jable' && !jableLoaded) {
+        void loadJable({ page: 1 });
+      } else if (site === 'xszav' && !xszavLoaded) {
+        void loadXszav({ page: 1 });
+      } else if (site === 'twrank' && !twrankLoaded) {
+        void loadTwrank('daily', 1);
+      } else if (site === 'pornhub' && !pornhubLoaded) {
+        void loadPornhub({ page: 1 });
+      } else if (site === 'momonga' && !momongaLoaded) {
+        void loadMomonga({ category: 'chin', page: 1 });
+      } else if (site === 'hitomi' && !hitomiLoaded) {
+        void loadHitomi({ category: 'index', page: 1 });
+      } else if (site === 'nukibooks' && !nukibooksLoaded) {
+        void loadNukibooks({ category: '', type: '', page: 1 });
+      } else if (site === 'pashalism' && !pashalismLoaded) {
+        void loadPashalism({ category: '', page: 1 });
+      } else if (site === 'eropuru' && !eropuruLoaded) {
+        void loadEropuru({ path: '/', p: 1, s: '' });
+      } else if (site === 'nijigazo' && !nijigazoLoaded) {
+        void loadNijigazo({ page: 1 });
+      } else if (site === 'hken' && !hkenLoaded) {
+        void loadHken({ mode: 'new', page: 1 });
+      } else if (site === 'minh' && !minhLoaded) {
+        void loadMinh({ category: '', page: 1 });
+      } else if (site === 'njavtv' && !njavLoaded) {
+        void loadNjavGenres();
+      }
+    },
+    [
+      missavLoaded,
+      xvideosLoaded,
+      jableLoaded,
+      xszavLoaded,
+      twrankLoaded,
+      pornhubLoaded,
+      momongaLoaded,
+      hitomiLoaded,
+      nukibooksLoaded,
+      pashalismLoaded,
+      eropuruLoaded,
+      nijigazoLoaded,
+      hkenLoaded,
+      minhLoaded,
+      njavLoaded,
+      loadMissav,
+      loadXvideos,
+      loadJable,
+      loadXszav,
+      loadTwrank,
+      loadPornhub,
+      loadMomonga,
+      loadHitomi,
+      loadNukibooks,
+      loadPashalism,
+      loadEropuru,
+      loadNijigazo,
+      loadHken,
+      loadMinh,
+      loadNjavGenres,
+    ],
+  );
+
+  const handleSelectSite = (site: SiteId) => {
+    setActiveSite(site);
+    setActiveTab('browse');
+    setErrorMessage('');
+    setCfBlock(null);
+    ensureSiteLoaded(site);
+  };
+
+  // --- Video, Gallery & Novel Openers ---
+
+  const openVideoForPlayback = async (site: SiteId, video: VideoCardItem) => {
     setLoadingVideoDetail(true);
     setCfBlock(null);
     setErrorMessage('');
     setActiveTab('player');
 
     try {
-      const params = new URLSearchParams({ slug: video.slug });
-      const res = await fetch(`/api/video?${params.toString()}`, {
+      const params = new URLSearchParams({ site });
+      if (video.url && video.url.startsWith('https://')) {
+        params.set('url', video.url);
+      }
+      if (video.slug) {
+        params.set('slug', video.slug);
+      }
+      const res = await fetch(apiUrl(`/api/video?${params.toString()}`), {
         headers: buildHeaders(),
       });
-      const data = await res.json();
+      const data = await readApiJson(res);
 
       if (!res.ok || !data.ok) {
         if (data.cloudflareBlocked) {
@@ -310,42 +1107,148 @@ export default function App() {
         detail.poster = video.thumbnail;
       }
       setActiveVideo(detail);
-    } catch {
-      setErrorMessage('動画ページの解析通信に失敗しました');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : '動画ページの解析通信に失敗しました');
     } finally {
       setLoadingVideoDetail(false);
     }
   };
 
-  const enqueueVideoCardDownload = (video: VideoCardItem) => {
+  const openGallery = async (
+    site: 'momonga' | 'hitomi' | 'nukibooks' | 'pashalism' | 'eropuru',
+    item: MangaCardItem,
+  ) => {
+    setLastGallerySite(site);
+    setLoadingMangaDetail(true);
+    setCfBlock(null);
+    setErrorMessage('');
+    setActiveTab('manga');
+
+    const routeSite = site === 'momonga' ? 'momon-ga' : site;
+    try {
+      const params = new URLSearchParams({ url: item.url });
+      if (item.id) params.set('id', item.id);
+      const res = await fetch(apiUrl(`/api/sites/${routeSite}/detail?${params.toString()}`), {
+        headers: buildHeaders(),
+      });
+      const data = await readApiJson(res);
+
+      if (!res.ok || !data.ok) {
+        if (data.cloudflareBlocked) {
+          setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+        } else {
+          setErrorMessage(data.error || '画像の読み込みに失敗しました');
+        }
+        return;
+      }
+
+      setActiveManga(data.manga as MangaDetail);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'ギャラリーページの解析通信に失敗しました');
+    } finally {
+      setLoadingMangaDetail(false);
+    }
+  };
+
+  const openNijigazo = async (item: MangaCardItem) => {
+    setLoadingMangaDetail(true);
+    setCfBlock(null);
+    setErrorMessage('');
+    setActiveTab('manga');
+
+    try {
+      const params = new URLSearchParams({ url: item.url });
+      const res = await fetch(apiUrl(`/api/sites/nijigazo/detail?${params.toString()}`), {
+        headers: buildHeaders(),
+      });
+      const data = await readApiJson(res);
+
+      if (!res.ok || !data.ok) {
+        if (data.cloudflareBlocked) {
+          setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+        } else {
+          setErrorMessage(data.error || '虹画像ページの読み込みに失敗しました');
+        }
+        return;
+      }
+
+      if (data.mode === 'video' && data.video?.streams?.length > 0) {
+        const detail = data.video as ExtractedVideoDetail;
+        if (!detail.poster && item.thumbnail) {
+          detail.poster = item.thumbnail;
+        }
+        setActiveVideo(detail);
+        setActiveTab('player');
+      } else {
+        setLastGallerySite('nijigazo');
+        setActiveManga(data.manga as MangaDetail);
+        setActiveTab('manga');
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : '虹画像ページの解析通信に失敗しました');
+    } finally {
+      setLoadingMangaDetail(false);
+    }
+  };
+
+  const openNovel = async (site: 'hken' | 'minh', item: NovelCardItem) => {
+    setLastNovelSite(site);
+    setLoadingNovelDetail(true);
+    setCfBlock(null);
+    setErrorMessage('');
+    setActiveTab('novel');
+
+    try {
+      const params = new URLSearchParams({ url: item.url });
+      if (item.id) params.set('id', item.id);
+      const res = await fetch(apiUrl(`/api/sites/${site}/detail?${params.toString()}`), {
+        headers: buildHeaders(),
+      });
+      const data = await readApiJson(res);
+
+      if (!res.ok || !data.ok) {
+        if (data.cloudflareBlocked) {
+          setCfBlock({ message: data.error, targetUrl: data.targetUrl });
+        } else {
+          setErrorMessage(data.error || '小説ページの読み込みに失敗しました');
+        }
+        return;
+      }
+
+      setActiveNovel(data.novel as NovelDetail);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : '小説ページの解析通信に失敗しました');
+    } finally {
+      setLoadingNovelDetail(false);
+    }
+  };
+
+  const enqueueVideoCardDownload = (site: SiteId, video: VideoCardItem) => {
+    const sourceSite: SourceSite | undefined =
+      video.site ?? (site === 'missav' || site === 'njavtv' ? site : undefined);
+
     downloadManager.enqueueDownload({
       title: video.title,
       code: video.code,
       slug: video.slug,
+      site: sourceSite,
+      pageUrl: video.url || undefined,
       thumbnail: video.thumbnail,
-      qualityLabel: '最高画質',
+      qualityLabel:
+        site === 'twrank' || site === 'xvideos' || site === 'nijigazo'
+          ? 'HTML5 MP4'
+          : '最高画質',
       filenameBase: video.code || video.slug,
     });
   };
 
   const handlePlayHistoryItem = (item: DownloadHistoryItem) => {
-    if (item.slug) {
-      void openVideoForPlayback({
-        slug: item.slug,
-        code: item.code,
-        title: item.title,
-        thumbnail: '',
-        duration: '',
-        url: `https://njavtv.com/ja/${item.slug}`,
-      });
-      return;
-    }
-
     if (item.m3u8Url) {
       setErrorMessage('');
+      const isMp4 = /\.mp4(\?|$)/i.test(item.m3u8Url);
       setActiveVideo({
         slug: item.slug || 'history-hls',
-        code: item.code || 'HLS',
+        code: item.code || (isMp4 ? 'MP4' : 'HLS'),
         title: item.title || item.filename,
         poster: '',
         duration: '',
@@ -354,84 +1257,60 @@ export default function App() {
         genres: [],
         maker: '',
         description: '',
-        sourceUrl: item.m3u8Url,
+        sourceUrl: item.pageUrl || item.m3u8Url,
+        site: item.site,
         streams: [
           {
-            label: item.qualityLabel || 'HLS (.m3u8)',
+            label: item.qualityLabel || (isMp4 ? 'Direct MP4' : 'HLS (.m3u8)'),
             quality: item.qualityLabel || 'auto',
             url: item.m3u8Url,
-            type: 'hls',
+            type: isMp4 ? 'mp4' : 'hls',
             sourceType: 'direct',
           },
         ],
       });
       setActiveTab('player');
+      return;
     }
-  };
 
-  const handleExtractSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    setLoadingExtract(true);
-    setCfBlock(null);
-    setErrorMessage('');
-    setExtractNotice('');
-
-    try {
-      const res = await fetch('/api/extract', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...buildHeaders(),
-        },
-        body: JSON.stringify({
-          url: extractUrlInput.trim(),
-          html: extractHtmlInput,
-        }),
+    if (item.slug || item.pageUrl) {
+      let siteGuess: SiteId = item.site ?? 'njavtv';
+      let urlGuess =
+        item.pageUrl ||
+        `https://${siteGuess === 'missav' ? 'missav.ws' : 'njavtv.com'}/ja/${item.slug}`;
+      if (item.pageUrl?.includes('twrank.net') || item.code.startsWith('TW-')) {
+        siteGuess = 'twrank';
+        urlGuess = item.pageUrl || `https://twrank.net/videos/${encodeURIComponent(item.slug || '')}`;
+      } else if (item.pageUrl?.includes('pornhub.com') || item.code.startsWith('PH-')) {
+        siteGuess = 'pornhub';
+        urlGuess =
+          item.pageUrl ||
+          `https://jp.pornhub.com/view_video.php?viewkey=${encodeURIComponent(item.slug || '')}`;
+      } else if (item.pageUrl?.includes('xvideos.com') || item.code.startsWith('XV-')) {
+        siteGuess = 'xvideos';
+        urlGuess =
+          item.pageUrl ||
+          `https://www.xvideos.com/video.${encodeURIComponent(item.slug || '')}/video`;
+      } else if (item.pageUrl?.includes('jable.tv')) {
+        siteGuess = 'jable';
+        urlGuess =
+          item.pageUrl || `https://jable.tv/videos/${encodeURIComponent(item.slug || '')}/`;
+      } else if (item.pageUrl?.includes('xsz-av.com')) {
+        siteGuess = 'xszav';
+        urlGuess = item.pageUrl || '';
+      } else if (item.pageUrl?.includes('niji-gazo.com')) {
+        siteGuess = 'nijigazo';
+        urlGuess = item.pageUrl || '';
+      }
+      void openVideoForPlayback(siteGuess, {
+        slug: item.slug || 'video',
+        code: item.code,
+        title: item.title,
+        thumbnail: '',
+        duration: '',
+        url: urlGuess,
+        site: item.site,
       });
-      const data = await res.json();
-
-      if (!res.ok || !data.ok) {
-        if (data.cloudflareBlocked) {
-          setCfBlock({ message: data.error, targetUrl: data.targetUrl });
-        } else {
-          setErrorMessage(data.error || '抽出に失敗しました');
-        }
-        return;
-      }
-
-      const detail = data.video as ExtractedVideoDetail | undefined;
-      const extractedGenres = (data.genres as GenreItem[]) ?? [];
-      const extractedVideos = (data.videos as VideoCardItem[]) ?? [];
-
-      if (extractedGenres.length > 0) {
-        setGenres(extractedGenres);
-      }
-
-      if (detail && detail.streams.length > 0) {
-        setActiveVideo(detail);
-        setActiveTab('player');
-        return;
-      }
-
-      if (extractedVideos.length > 0) {
-        setSearchVideos(extractedVideos);
-        setActiveQuery('HTML抽出一覧');
-        setActiveTab('search');
-        return;
-      }
-
-      if (extractedGenres.length > 0) {
-        setActiveTab('genres');
-        return;
-      }
-
-      setExtractNotice(
-        'HTML内に .m3u8 ストリームまたはジャンル・動画一覧を検出できませんでした。動画再生ページの完全なHTMLソースまたは .m3u8 URL を入力してください。',
-      );
-    } catch {
-      setErrorMessage('抽出リクエストに失敗しました');
-    } finally {
-      setLoadingExtract(false);
     }
   };
 
@@ -441,72 +1320,95 @@ export default function App() {
     if (!url) return;
 
     setErrorMessage('');
+    const isMp4 = /\.mp4(\?|$)/i.test(url);
     setActiveVideo({
-      slug: 'direct-hls',
-      code: 'DIRECT-HLS',
-      title: url.split('/').slice(-2).join('/') || 'Direct HLS Stream',
+      slug: isMp4 ? 'direct-mp4' : 'direct-hls',
+      code: isMp4 ? 'DIRECT-MP4' : 'DIRECT-HLS',
+      title: url.split('/').slice(-2).join('/') || 'Direct Stream',
       poster: '',
       duration: '',
       releaseDate: '',
       actresses: [],
       genres: [],
       maker: '',
-      description: '直接指定された .m3u8 ストリームURL',
+      description: '直接指定されたストリームURL',
       sourceUrl: url,
       streams: [
         {
-          label: 'Direct HLS (.m3u8)',
+          label: isMp4 ? 'Direct MP4 (HTML5)' : 'Direct HLS (.m3u8)',
           quality: 'auto',
           url,
-          type: 'hls',
+          type: isMp4 ? 'mp4' : 'hls',
           sourceType: 'direct',
         },
       ],
     });
   };
 
-  const filteredGenres = useMemo(() => {
-    const q = genreFilter.trim().toLowerCase();
-    if (!q) return genres;
-    return genres.filter(
-      (g) => g.name.toLowerCase().includes(q) || g.slug.toLowerCase().includes(q),
+  // Initial Study Portal Gate (renders normally as study portal until unlocked via Login)
+  if (!authToken) {
+    return (
+      <StudyPortal
+        apiBaseUrl={config.apiBaseUrl}
+        onLoginSuccess={(token: string) => setAuthToken(token)}
+      />
     );
-  }, [genres, genreFilter]);
+  }
+
+  if (!ageVerified) {
+    return <AgeGate onConfirm={handleConfirmAge} />;
+  }
+
+  if (!termsAccepted) {
+    return <TermsGate onAccept={handleAcceptTerms} onDecline={handleDeclineTerms} />;
+  }
 
   const navItems: Array<{ id: ActiveTab; label: string; count?: number }> = [
-    { id: 'genres', label: 'ジャンル' },
-    { id: 'search', label: '検索' },
-    { id: 'extract', label: 'URL・HTML抽出' },
+    { id: 'portal', label: 'サイト一覧' },
+    { id: 'browse', label: '動画・漫画・小説' },
     { id: 'downloads', label: 'キュー・履歴', count: downloadManager.queue.length },
     { id: 'settings', label: '接続設定' },
   ];
 
+  const handleNavClick = (tab: ActiveTab) => {
+    setActiveTab(tab);
+    setErrorMessage('');
+    setCfBlock(null);
+    if (tab === 'browse') {
+      ensureSiteLoaded(activeSite);
+    }
+  };
+
+  const latestReadyFile = downloadManager.latestReadyFile;
+  const latestSavingState = latestReadyFile
+    ? downloadManager.savingStates[latestReadyFile.id]
+    : undefined;
+
   return (
-    <div className="min-h-screen bg-[#0A0A0C] text-zinc-100 flex flex-col">
+    <div className="min-h-screen bg-[#0A0D14] text-zinc-100 flex flex-col">
       {/* 3-Zone Top Bar Contract (Desktop) + Clean Scrollable Mobile Nav */}
-      <header className="md:sticky md:top-0 z-30 border-b border-zinc-800/80 bg-[#0A0A0C]/95 backdrop-blur-md">
+      <header className="md:sticky md:top-0 z-30 border-b border-zinc-800/80 bg-[#0A0D14]/95 backdrop-blur-md">
         <div className="mx-auto max-w-[1440px] flex items-center justify-between gap-4 md:gap-8 px-4 md:px-6 py-3">
           {/* Zone 1: Single-element Brand Wordmark */}
           <button
             type="button"
-            onClick={() => setActiveTab('genres')}
-            className="text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 rounded"
+            onClick={() => handleNavClick('portal')}
+            className="text-lg font-bold tracking-widest text-white whitespace-nowrap shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 rounded"
           >
-            StreamLens
+            MIST
           </button>
 
           {/* Zone 2: Desktop single-line text nav links */}
           <nav className="hidden md:flex items-center gap-6" aria-label="メインナビゲーション">
             {navItems.map((item) => {
-              const isActive = activeTab === item.id;
+              const isActive =
+                activeTab === item.id ||
+                ((activeTab === 'manga' || activeTab === 'novel') && item.id === 'browse');
               return (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => {
-                    setActiveTab(item.id);
-                    setErrorMessage('');
-                  }}
+                  onClick={() => handleNavClick(item.id)}
                   className={`inline-flex items-center gap-1.5 py-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 border-b-2 ${
                     isActive
                       ? 'border-rose-500 text-white'
@@ -543,15 +1445,14 @@ export default function App() {
           aria-label="モバイルナビゲーション"
         >
           {navItems.map((item) => {
-            const isActive = activeTab === item.id;
+            const isActive =
+              activeTab === item.id ||
+              ((activeTab === 'manga' || activeTab === 'novel') && item.id === 'browse');
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => {
-                  setActiveTab(item.id);
-                  setErrorMessage('');
-                }}
+                onClick={() => handleNavClick(item.id)}
                 className={`inline-flex items-center gap-1 min-h-[42px] py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 border-b-2 ${
                   isActive
                     ? 'border-rose-500 text-white'
@@ -593,535 +1494,168 @@ export default function App() {
           </div>
         )}
 
-        {/* GENRES TAB */}
-        {activeTab === 'genres' && (
-          <section className="space-y-8">
-            <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-zinc-800/80 pb-6">
-              <div className="space-y-1.5">
-                <h1 className="text-2xl font-bold tracking-tight text-white">
-                  ジャンル一覧
-                </h1>
-                <p className="text-sm text-zinc-400">
-                  njavtv.com/ja/genres からカテゴリを取得し、作品検索とHLSストリーム抽出を行います。
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3">
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!searchInput.trim()) return;
-                    setActiveTab('search');
-                    void runSearch(searchInput, 1, searchSort);
-                  }}
-                  className="flex items-center gap-2"
-                >
-                  <div className="relative">
-                    <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="text"
-                      value={searchInput}
-                      onChange={(e) => setSearchInput(e.target.value)}
-                      placeholder="作品を検索（品番・女優名）..."
-                      className="w-56 sm:w-64 rounded-lg border border-zinc-800 bg-[#141418] pl-9 pr-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={!searchInput.trim()}
-                    className="rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-500 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-                  >
-                    検索
-                  </button>
-                </form>
-
-                <input
-                  type="text"
-                  value={genreFilter}
-                  onChange={(e) => setGenreFilter(e.target.value)}
-                  placeholder="ジャンル絞り込み..."
-                  className="w-44 rounded-lg border border-zinc-800 bg-[#141418] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                />
-
-                <button
-                  type="button"
-                  onClick={() => void loadGenres()}
-                  disabled={loadingGenres}
-                  className="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-[#141418] px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loadingGenres ? 'animate-spin' : ''}`} />
-                  再取得
-                </button>
-              </div>
-            </div>
-
-            {loadingGenres ? (
-              <div className="py-16 flex flex-col items-center justify-center gap-3 text-zinc-400">
-                <Loader2 className="w-6 h-6 animate-spin text-rose-500" />
-                <span className="text-sm">ジャンル一覧を取得中...</span>
-              </div>
-            ) : filteredGenres.length > 0 ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5">
-                {filteredGenres.map((genre) => {
-                  const isSelected = selectedGenre?.slug === genre.slug;
-                  return (
-                    <button
-                      key={genre.slug}
-                      type="button"
-                      onClick={() => void loadGenreVideos(genre, 1, genreSort)}
-                      className={`flex items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
-                        isSelected
-                          ? 'border-rose-500 bg-rose-600/15 text-white'
-                          : 'border-zinc-800/90 bg-[#141418] text-zinc-300 hover:border-zinc-700 hover:text-white'
-                      }`}
-                    >
-                      <span className="text-sm font-medium truncate">{genre.name}</span>
-                      {genre.count && (
-                        <span className="text-xs font-mono tabular-nums text-zinc-500 shrink-0">
-                          {genre.count}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="rounded-xl border border-zinc-800/80 bg-[#141418] p-8 text-center space-y-3">
-                <FolderSearch className="w-8 h-8 text-zinc-600 mx-auto" />
-                <p className="text-sm text-zinc-300">
-                  表示できるジャンルがありません。上の「再取得」または「URL・HTML抽出」から /ja/genres のHTMLを読み込めます。
-                </p>
-              </div>
-            )}
-
-            {/* Selected Genre Video Grid */}
-            {selectedGenre && (
-              <div className="space-y-5 pt-4 border-t border-zinc-800/80">
-                <div className="flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-center gap-3">
-                    <h2 className="text-lg font-semibold text-white">{selectedGenre.name}</h2>
-                    <span className="text-xs text-zinc-500 font-mono">
-                      Page {genrePagination.currentPage}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <SlidersHorizontal className="w-4 h-4 text-zinc-500" />
-                    <select
-                      value={genreSort}
-                      onChange={(e) => {
-                        const nextSort = e.target.value;
-                        setGenreSort(nextSort);
-                        void loadGenreVideos(selectedGenre, 1, nextSort);
-                      }}
-                      className="rounded-lg border border-zinc-800 bg-[#141418] px-3 py-1.5 text-xs text-zinc-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                    >
-                      {SORT_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {loadingGenreVideos ? (
-                  <div className="py-16 flex flex-col items-center justify-center gap-3 text-zinc-400">
-                    <Loader2 className="w-6 h-6 animate-spin text-rose-500" />
-                    <span className="text-sm">動画リストを読み込み中...</span>
-                  </div>
-                ) : (
-                  <>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-                      {genreVideos.map((video) => {
-                        const queuedItem = downloadManager.queue.find(
-                          (q) => q.slug === video.slug,
-                        );
-                        return (
-                          <div key={video.slug} className="group space-y-2">
-                            <button
-                              type="button"
-                              onClick={() => void openVideoForPlayback(video)}
-                              className="w-full text-left space-y-2.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 rounded-lg"
-                            >
-                              <VideoThumbnail
-                                src={video.thumbnail}
-                                alt={video.title}
-                                code={video.code}
-                              />
-                              <h3 className="px-0.5 text-sm font-medium text-zinc-200 group-hover:text-white line-clamp-2 leading-snug">
-                                {video.title}
-                              </h3>
-                            </button>
-                            <div className="flex items-center justify-between gap-2 px-0.5 text-xs font-mono tabular-nums">
-                              <div className="flex items-center gap-1.5 text-zinc-400 min-w-0 truncate">
-                                <span className="text-rose-400 font-medium">{video.code}</span>
-                                {video.duration && (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span>{video.duration}</span>
-                                  </>
-                                )}
-                                {video.badge && (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span>{video.badge}</span>
-                                  </>
-                                )}
-                              </div>
-                              <button
-                                type="button"
-                                disabled={Boolean(queuedItem)}
-                                onClick={() => enqueueVideoCardDownload(video)}
-                                className={`inline-flex items-center gap-1 font-sans text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-                                  queuedItem
-                                    ? 'text-emerald-400 cursor-default'
-                                    : 'text-zinc-400 hover:text-rose-400'
-                                }`}
-                              >
-                                {queuedItem ? (
-                                  <>
-                                    <Check className="w-3 h-3" />
-                                    {queuedItem.status === 'queued'
-                                      ? '待機中'
-                                      : `${queuedItem.totalSegments > 0 ? Math.round((queuedItem.completedSegments / queuedItem.totalSegments) * 100) : 0}%`}
-                                  </>
-                                ) : (
-                                  <>
-                                    <Download className="w-3 h-3" />
-                                    MP4キュー
-                                  </>
-                                )}
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    {/* Pagination */}
-                    <div className="flex items-center justify-center gap-3 pt-4">
-                      <button
-                        type="button"
-                        disabled={!genrePagination.hasPrev}
-                        onClick={() =>
-                          void loadGenreVideos(
-                            selectedGenre,
-                            Math.max(1, genrePagination.currentPage - 1),
-                            genreSort,
-                          )
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-[#141418] px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 whitespace-nowrap shrink-0"
-                      >
-                        <ChevronLeft className="w-4 h-4" />
-                        前へ
-                      </button>
-                      <span className="text-xs font-mono tabular-nums text-zinc-400">
-                        {genrePagination.currentPage}
-                        {genrePagination.totalPages ? ` / ${genrePagination.totalPages}` : ''}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={!genrePagination.hasNext}
-                        onClick={() =>
-                          void loadGenreVideos(
-                            selectedGenre,
-                            genrePagination.currentPage + 1,
-                            genreSort,
-                          )
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-[#141418] px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 whitespace-nowrap shrink-0"
-                      >
-                        次へ
-                        <ChevronRight className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
-          </section>
+        {/* PORTAL TAB */}
+        {activeTab === 'portal' && (
+          <PortalView
+            onSelectSite={handleSelectSite}
+            onSelectTab={(tab) => handleNavClick(tab)}
+          />
         )}
 
-        {/* SEARCH TAB */}
-        {activeTab === 'search' && (
-          <section className="space-y-8">
-            <div className="space-y-4 border-b border-zinc-800/80 pb-6">
-              <div className="space-y-1.5">
-                <h1 className="text-2xl font-bold tracking-tight text-white">作品検索</h1>
-                <p className="text-sm text-zinc-400">
-                  品番（例: SSIS-001）、タイトル、女優名で njavtv.com を検索し、クリックでHLS再生します。
-                </p>
-              </div>
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void runSearch(searchInput, 1, searchSort);
-                }}
-                className="flex flex-wrap items-center gap-3"
-              >
-                <div className="relative flex-1 min-w-[260px]">
-                  <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={searchInput}
-                    onChange={(e) => setSearchInput(e.target.value)}
-                    placeholder="検索キーワード・品番・女優名を入力..."
-                    className="w-full rounded-lg border border-zinc-800 bg-[#141418] pl-10 pr-4 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                  />
-                </div>
-
-                <select
-                  value={searchSort}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setSearchSort(next);
-                    if (activeQuery) {
-                      void runSearch(activeQuery, 1, next);
-                    }
-                  }}
-                  className="rounded-lg border border-zinc-800 bg-[#141418] px-3.5 py-2.5 text-sm text-zinc-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                >
-                  {SORT_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-
-                <button
-                  type="submit"
-                  disabled={loadingSearch || !searchInput.trim()}
-                  className="inline-flex items-center gap-2 rounded-lg bg-rose-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-rose-500 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-                >
-                  {loadingSearch ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Search className="w-4 h-4" />
-                  )}
-                  検索
-                </button>
-              </form>
-            </div>
-
-            {loadingSearch ? (
-              <div className="py-16 flex flex-col items-center justify-center gap-3 text-zinc-400">
-                <Loader2 className="w-6 h-6 animate-spin text-rose-500" />
-                <span className="text-sm">「{activeQuery}」を検索中...</span>
-              </div>
-            ) : searchVideos.length > 0 ? (
-              <div className="space-y-6">
-                <div className="flex items-center justify-between text-xs text-zinc-400">
-                  <span>
-                    検索結果: <strong className="text-zinc-200">{activeQuery}</strong>
-                  </span>
-                  <span className="font-mono tabular-nums">{searchVideos.length} 件表示</span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-                  {searchVideos.map((video) => {
-                    const queuedItem = downloadManager.queue.find(
-                      (q) => q.slug === video.slug,
-                    );
-                    return (
-                      <div key={video.slug} className="group space-y-2">
-                        <button
-                          type="button"
-                          onClick={() => void openVideoForPlayback(video)}
-                          className="w-full text-left space-y-2.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 rounded-lg"
-                        >
-                          <VideoThumbnail
-                            src={video.thumbnail}
-                            alt={video.title}
-                            code={video.code}
-                          />
-                          <h3 className="px-0.5 text-sm font-medium text-zinc-200 group-hover:text-white line-clamp-2 leading-snug">
-                            {video.title}
-                          </h3>
-                        </button>
-                        <div className="flex items-center justify-between gap-2 px-0.5 text-xs font-mono tabular-nums">
-                          <div className="flex items-center gap-1.5 text-zinc-400 min-w-0 truncate">
-                            <span className="text-rose-400 font-medium">{video.code}</span>
-                            {video.duration && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span>{video.duration}</span>
-                              </>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            disabled={Boolean(queuedItem)}
-                            onClick={() => enqueueVideoCardDownload(video)}
-                            className={`inline-flex items-center gap-1 font-sans text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-                              queuedItem
-                                ? 'text-emerald-400 cursor-default'
-                                : 'text-zinc-400 hover:text-rose-400'
-                            }`}
-                          >
-                            {queuedItem ? (
-                              <>
-                                <Check className="w-3 h-3" />
-                                {queuedItem.status === 'queued'
-                                  ? '待機中'
-                                  : `${queuedItem.totalSegments > 0 ? Math.round((queuedItem.completedSegments / queuedItem.totalSegments) * 100) : 0}%`}
-                              </>
-                            ) : (
-                              <>
-                                <Download className="w-3 h-3" />
-                                MP4キュー
-                              </>
-                            )}
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {(searchPagination.hasPrev || searchPagination.hasNext) && (
-                  <div className="flex items-center justify-center gap-3 pt-4">
-                    <button
-                      type="button"
-                      disabled={!searchPagination.hasPrev}
-                      onClick={() =>
-                        void runSearch(
-                          activeQuery,
-                          Math.max(1, searchPagination.currentPage - 1),
-                          searchSort,
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-[#141418] px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 whitespace-nowrap shrink-0"
-                    >
-                      <ChevronLeft className="w-4 h-4" />
-                      前へ
-                    </button>
-                    <span className="text-xs font-mono tabular-nums text-zinc-400">
-                      {searchPagination.currentPage}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={!searchPagination.hasNext}
-                      onClick={() =>
-                        void runSearch(
-                          activeQuery,
-                          searchPagination.currentPage + 1,
-                          searchSort,
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-[#141418] px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 whitespace-nowrap shrink-0"
-                    >
-                      次へ
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="rounded-xl border border-zinc-800/80 bg-[#141418] p-10 text-center space-y-2">
-                <Search className="w-8 h-8 text-zinc-600 mx-auto" />
-                <p className="text-sm text-zinc-300">
-                  {activeQuery
-                    ? `「${activeQuery}」に一致する動画が見つかりませんでした`
-                    : '上の検索ボックスから作品を検索してください'}
-                </p>
-              </div>
-            )}
-          </section>
+        {/* BROWSE TAB (Multi-Site) */}
+        {activeTab === 'browse' && (
+          <SiteBrowserView
+            activeSite={activeSite}
+            onSelectSite={handleSelectSite}
+            apiBaseUrl={config.apiBaseUrl}
+            queue={downloadManager.queue}
+            onPlayVideo={(site, video) => void openVideoForPlayback(site, video)}
+            onEnqueueVideo={enqueueVideoCardDownload}
+            missavGenres={missavGenres}
+            missavSelectedGenre={missavSelectedGenre}
+            missavVideos={missavVideos}
+            missavPagination={missavPagination}
+            missavSort={missavSort}
+            missavQuery={missavQuery}
+            loadingMissav={loadingMissav}
+            onLoadMissav={(opts) => void loadMissav(opts)}
+            njavGenres={njavGenres}
+            njavSelectedGenre={njavSelectedGenre}
+            njavVideos={njavVideos}
+            njavPagination={njavPagination}
+            njavSort={njavSort}
+            njavQuery={njavQuery}
+            loadingNjavGenres={loadingNjavGenres}
+            loadingNjavVideos={loadingNjavVideos}
+            onRefreshNjavGenres={() => void loadNjavGenres()}
+            onLoadNjavGenreVideos={(genre, page, sort) =>
+              void loadNjavGenreVideos(genre, page, sort)
+            }
+            onSearchNjav={(q, page, sort) => void searchNjav(q, page, sort)}
+            twrankPeriod={twrankPeriod}
+            twrankVideos={twrankVideos}
+            twrankPagination={twrankPagination}
+            loadingTwrank={loadingTwrank}
+            onLoadTwrank={(period, page) => void loadTwrank(period, page)}
+            pornhubSort={pornhubSort}
+            pornhubQuery={pornhubQuery}
+            pornhubVideos={pornhubVideos}
+            pornhubPagination={pornhubPagination}
+            loadingPornhub={loadingPornhub}
+            onLoadPornhub={(opts) => void loadPornhub(opts)}
+            momongaCategory={momongaCategory}
+            momongaQuery={momongaQuery}
+            momongaItems={momongaItems}
+            momongaPagination={momongaPagination}
+            loadingMomonga={loadingMomonga}
+            onLoadMomonga={(opts) => void loadMomonga(opts)}
+            hitomiCategory={hitomiCategory}
+            hitomiQuery={hitomiQuery}
+            hitomiItems={hitomiItems}
+            hitomiPagination={hitomiPagination}
+            loadingHitomi={loadingHitomi}
+            onLoadHitomi={(opts) => void loadHitomi(opts)}
+            nukibooksCategory={nukibooksCategory}
+            nukibooksType={nukibooksType}
+            nukibooksQuery={nukibooksQuery}
+            nukibooksItems={nukibooksItems}
+            nukibooksPagination={nukibooksPagination}
+            loadingNukibooks={loadingNukibooks}
+            onLoadNukibooks={(opts) => void loadNukibooks(opts)}
+            pashalismCategory={pashalismCategory}
+            pashalismQuery={pashalismQuery}
+            pashalismItems={pashalismItems}
+            pashalismPagination={pashalismPagination}
+            loadingPashalism={loadingPashalism}
+            onLoadPashalism={(opts) => void loadPashalism(opts)}
+            eropuruPath={eropuruPath}
+            eropuruTitle={eropuruTitle}
+            eropuruSort={eropuruSort}
+            eropuruCollections={eropuruCollections}
+            eropuruItems={eropuruItems}
+            eropuruPagination={eropuruPagination}
+            loadingEropuru={loadingEropuru}
+            onLoadEropuru={(opts) => void loadEropuru(opts)}
+            onOpenGallery={(site, item) => void openGallery(site, item)}
+            xvideosQuery={xvideosQuery}
+            xvideosVideos={xvideosVideos}
+            xvideosPagination={xvideosPagination}
+            loadingXvideos={loadingXvideos}
+            onLoadXvideos={(opts) => void loadXvideos(opts)}
+            jableQuery={jableQuery}
+            jableVideos={jableVideos}
+            jablePagination={jablePagination}
+            loadingJable={loadingJable}
+            onLoadJable={(opts) => void loadJable(opts)}
+            xszavQuery={xszavQuery}
+            xszavVideos={xszavVideos}
+            xszavPagination={xszavPagination}
+            loadingXszav={loadingXszav}
+            onLoadXszav={(opts) => void loadXszav(opts)}
+            nijigazoQuery={nijigazoQuery}
+            nijigazoItems={nijigazoItems}
+            nijigazoPagination={nijigazoPagination}
+            loadingNijigazo={loadingNijigazo}
+            onLoadNijigazo={(opts) => void loadNijigazo(opts)}
+            onOpenNijigazo={(item) => void openNijigazo(item)}
+            hkenMode={hkenMode}
+            hkenQuery={hkenQuery}
+            hkenItems={hkenItems}
+            hkenPagination={hkenPagination}
+            loadingHken={loadingHken}
+            onLoadHken={(opts) => void loadHken(opts)}
+            minhCategory={minhCategory}
+            minhQuery={minhQuery}
+            minhItems={minhItems}
+            minhPagination={minhPagination}
+            loadingMinh={loadingMinh}
+            onLoadMinh={(opts) => void loadMinh(opts)}
+            onOpenNovel={(site, item) => void openNovel(site, item)}
+          />
         )}
 
-        {/* EXTRACT TAB */}
-        {activeTab === 'extract' && (
-          <section className="max-w-4xl space-y-6">
-            <div className="space-y-1.5 border-b border-zinc-800/80 pb-6">
-              <h1 className="text-2xl font-bold tracking-tight text-white">
-                URL・HTMLソースから HLS 抽出
-              </h1>
-              <p className="text-sm text-zinc-400 leading-relaxed">
-                動画ページURL、直接の <code className="font-mono text-zinc-200">.m3u8</code> URL、またはブラウザで開いたページの HTMLソース（<code className="font-mono text-zinc-200">eval(function(p,a,c,k,e,d)...)</code> を含む）を貼り付けてストリームやジャンル一覧を抽出できます。
-              </p>
-            </div>
+        {/* MANGA & IMAGE GALLERY READER TAB */}
+        {activeTab === 'manga' && (
+          <MangaReader
+            manga={activeManga}
+            loading={loadingMangaDetail}
+            onBackToList={() => {
+              setActiveSite(lastGallerySite);
+              setActiveTab('browse');
+              ensureSiteLoaded(lastGallerySite);
+            }}
+            buildHeaders={buildHeaders}
+            apiBaseUrl={config.apiBaseUrl}
+          />
+        )}
 
-            <form onSubmit={handleExtractSubmit} className="space-y-5">
-              <div className="space-y-2">
-                <label htmlFor="extract-url" className="block text-sm font-medium text-zinc-200">
-                  対象URL（njavtv.com ページURL または .m3u8 URL）
-                </label>
-                <input
-                  id="extract-url"
-                  type="url"
-                  value={extractUrlInput}
-                  onChange={(e) => setExtractUrlInput(e.target.value)}
-                  placeholder="https://njavtv.com/ja/... または https://surrit.com/.../playlist.m3u8"
-                  className="w-full rounded-lg border border-zinc-800 bg-[#141418] px-4 py-2.5 text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                />
-              </div>
-
-              <div className="space-y-2">
-                <label htmlFor="extract-html" className="block text-sm font-medium text-zinc-200">
-                  HTMLソース / スクリプト貼り付け（Cloudflare通過後のブラウザソース用・任意）
-                </label>
-                <textarea
-                  id="extract-html"
-                  rows={9}
-                  value={extractHtmlInput}
-                  onChange={(e) => setExtractHtmlInput(e.target.value)}
-                  placeholder="ブラウザで対象ページを開き「ページのソースを表示 (Ctrl+U)」した内容をそのまま貼り付けると、難読化された HLS (.m3u8) やジャンル・動画一覧を安全に解析・抽出します..."
-                  className="w-full rounded-lg border border-zinc-800 bg-[#141418] p-4 text-xs font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                />
-              </div>
-
-              {extractNotice && (
-                <div className="rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-3 text-sm text-zinc-300">
-                  {extractNotice}
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="submit"
-                  disabled={loadingExtract || (!extractUrlInput.trim() && !extractHtmlInput.trim())}
-                  className="inline-flex items-center gap-2 rounded-lg bg-rose-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-rose-500 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-                >
-                  {loadingExtract ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Code2 className="w-4 h-4" />
-                  )}
-                  抽出して再生 / 表示
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExtractUrlInput('');
-                    setExtractHtmlInput('');
-                    setExtractNotice('');
-                  }}
-                  className="rounded-lg border border-zinc-800 bg-[#141418] px-4 py-2.5 text-sm font-medium text-zinc-300 hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0"
-                >
-                  クリア
-                </button>
-              </div>
-            </form>
-          </section>
+        {/* NOVEL READER TAB */}
+        {activeTab === 'novel' && (
+          <NovelReader
+            novel={activeNovel}
+            loading={loadingNovelDetail}
+            onBackToList={() => {
+              setActiveSite(lastNovelSite);
+              setActiveTab('browse');
+              ensureSiteLoaded(lastNovelSite);
+            }}
+          />
         )}
 
         {/* PLAYER TAB */}
         {activeTab === 'player' && (
           <section className="space-y-8">
-            {/* Quick Direct M3U8 Loader */}
+            {/* Quick Direct M3U8 / MP4 Loader */}
             <form
               onSubmit={handleDirectM3u8Play}
-              className="flex flex-wrap items-center gap-3 rounded-xl border border-zinc-800/80 bg-[#141418] p-3.5"
+              className="flex flex-wrap items-center gap-3 rounded-xl border border-zinc-800/80 bg-[#111520] p-3.5"
             >
               <input
                 type="url"
                 value={directM3u8Input}
                 onChange={(e) => setDirectM3u8Input(e.target.value)}
-                placeholder="抽出した .m3u8 URL を直接入力して再生 (例: https://surrit.com/.../playlist.m3u8)"
-                className="flex-1 min-w-[260px] rounded-lg border border-zinc-800 bg-[#0A0A0C] px-3.5 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                placeholder="抽出した .m3u8 または .mp4 URL を直接入力して再生..."
+                className="flex-1 min-w-[260px] rounded-lg border border-zinc-800 bg-[#0A0D14] px-3.5 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
               />
               <button
                 type="submit"
@@ -1134,42 +1668,60 @@ export default function App() {
             </form>
 
             {loadingVideoDetail ? (
-              <div className="aspect-video w-full rounded-xl border border-zinc-800/80 bg-[#111115] flex flex-col items-center justify-center gap-3 text-zinc-400">
+              <div className="aspect-video w-full rounded-xl border border-zinc-800/80 bg-[#111520] flex flex-col items-center justify-center gap-3 text-zinc-400">
                 <Loader2 className="w-7 h-7 animate-spin text-rose-500" />
-                <span className="text-sm">動画ページから HLS (.m3u8) を抽出中...</span>
+                <span className="text-sm">動画ページからストリームを抽出中...</span>
               </div>
             ) : (
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 items-start">
                 {/* Main 16:9 Player Column */}
                 <div className="lg:col-span-2 space-y-5">
-                  <HlsPlayer
-                    streams={activeVideo?.streams ?? []}
-                    poster={activeVideo?.poster}
-                    title={activeVideo?.title}
-                    code={activeVideo?.code}
-                    slug={activeVideo?.slug}
-                    filenameBase={activeVideo?.code || activeVideo?.slug}
-                    queue={downloadManager.queue}
-                    readyFileForCurrent={
-                      activeVideo
-                        ? (() => {
-                            const match = downloadManager.history.find(
-                              (h) =>
-                                h.status === 'completed' &&
-                                ((activeVideo.slug && h.slug === activeVideo.slug) ||
-                                  activeVideo.streams.some((s) => s.url === h.m3u8Url)) &&
-                                Boolean(downloadManager.readyFiles[h.id]),
-                            );
-                            return match ? downloadManager.readyFiles[match.id] : null;
-                          })()
-                        : null
-                    }
-                    onEnqueueDownload={(input) => {
-                      downloadManager.enqueueDownload(input);
-                    }}
-                    onCancelDownload={downloadManager.cancelDownload}
-                    onOpenDownloadsTab={() => setActiveTab('downloads')}
-                  />
+                  {(() => {
+                    const readyFileForCurrent = activeVideo
+                      ? (() => {
+                          const match = downloadManager.history.find(
+                            (h) =>
+                              h.status === 'completed' &&
+                              ((activeVideo.slug && h.slug === activeVideo.slug) ||
+                                (activeVideo.sourceUrl && h.pageUrl === activeVideo.sourceUrl) ||
+                                activeVideo.streams.some((s) => s.url === h.m3u8Url)) &&
+                              Boolean(downloadManager.readyFiles[h.id]),
+                          );
+                          return match ? downloadManager.readyFiles[match.id] : null;
+                        })()
+                      : null;
+
+                    return (
+                      <HlsPlayer
+                        streams={activeVideo?.streams ?? []}
+                        poster={activeVideo?.poster}
+                        title={activeVideo?.title}
+                        code={activeVideo?.code}
+                        slug={activeVideo?.slug}
+                        site={activeVideo?.site}
+                        pageUrl={activeVideo?.sourceUrl}
+                        filenameBase={activeVideo?.code || activeVideo?.slug}
+                        apiBaseUrl={config.apiBaseUrl}
+                        buildHeaders={buildHeaders}
+                        queue={downloadManager.queue}
+                        readyFileForCurrent={readyFileForCurrent}
+                        savingStateForCurrent={
+                          readyFileForCurrent
+                            ? downloadManager.savingStates[readyFileForCurrent.id] ?? null
+                            : null
+                        }
+                        onEnqueueDownload={(input) => {
+                          downloadManager.enqueueDownload({
+                            ...input,
+                            pageUrl: input.pageUrl || activeVideo?.sourceUrl,
+                          });
+                        }}
+                        onCancelDownload={downloadManager.cancelDownload}
+                        onSaveReadyFile={(rf) => void downloadManager.saveReadyFile(rf)}
+                        onOpenDownloadsTab={() => setActiveTab('downloads')}
+                      />
+                    );
+                  })()}
 
                   {activeVideo && (
                     <div className="space-y-3 pt-2">
@@ -1209,9 +1761,9 @@ export default function App() {
                 </div>
 
                 {/* Right Metadata & Extracted Streams Panel */}
-                <aside className="space-y-6 rounded-xl border border-zinc-800/80 bg-[#141418] p-5">
+                <aside className="space-y-6 rounded-xl border border-zinc-800/80 bg-[#111520] p-5">
                   <div className="space-y-3">
-                    <h2 className="text-sm font-semibold text-white">抽出された HLS ストリーム</h2>
+                    <h2 className="text-sm font-semibold text-white">抽出されたストリーム</h2>
                     {activeVideo && activeVideo.streams.length > 0 ? (
                       <div className="divide-y divide-zinc-800/80">
                         {activeVideo.streams.map((s) => {
@@ -1230,6 +1782,8 @@ export default function App() {
                                       title: activeVideo.title,
                                       code: activeVideo.code,
                                       slug: activeVideo.slug,
+                                      site: activeVideo.site,
+                                      pageUrl: activeVideo.sourceUrl,
                                       thumbnail: activeVideo.poster,
                                       m3u8Url: s.url,
                                       qualityLabel: s.label || s.quality,
@@ -1265,8 +1819,8 @@ export default function App() {
                     ) : (
                       <p className="text-xs text-zinc-500">
                         {activeVideo
-                          ? 'このページからは .m3u8 URL を検出できませんでした。HTMLソース抽出をお試しください。'
-                          : '動画を選択すると抽出された .m3u8 一覧が表示されます。'}
+                          ? 'このページからはストリーム URL を検出できませんでした。'
+                          : '動画を選択すると抽出されたストリーム一覧が表示されます。'}
                       </p>
                     )}
                   </div>
@@ -1280,9 +1834,14 @@ export default function App() {
                             key={name}
                             type="button"
                             onClick={() => {
-                              setSearchInput(name);
-                              setActiveTab('search');
-                              void runSearch(name, 1, searchSort);
+                              const targetSite = activeVideo.site === 'missav' ? 'missav' : 'njavtv';
+                              setActiveSite(targetSite);
+                              setActiveTab('browse');
+                              if (targetSite === 'missav') {
+                                void loadMissav({ mode: 'search', q: name, page: 1 });
+                              } else {
+                                void searchNjav(name, 1, njavSort);
+                              }
                             }}
                             className="text-xs text-zinc-200 hover:text-rose-400 underline underline-offset-4 transition-colors"
                           >
@@ -1302,10 +1861,16 @@ export default function App() {
                             key={g.slug}
                             type="button"
                             onClick={() => {
-                              setActiveTab('genres');
-                              void loadGenreVideos(g, 1, genreSort);
+                              const targetSite = g.site ?? (activeVideo.site === 'missav' ? 'missav' : 'njavtv');
+                              setActiveSite(targetSite);
+                              setActiveTab('browse');
+                              if (targetSite === 'missav') {
+                                void loadMissav({ mode: 'genre', genre: g, page: 1 });
+                              } else {
+                                void loadNjavGenreVideos(g, 1, njavSort);
+                              }
                             }}
-                            className="rounded-md border border-zinc-800 bg-[#0A0A0C] px-2.5 py-1 text-xs text-zinc-300 hover:border-rose-500/60 hover:text-white transition-colors"
+                            className="rounded-md border border-zinc-800 bg-[#0A0D14] px-2.5 py-1 text-xs text-zinc-300 hover:border-rose-500/60 hover:text-white transition-colors"
                           >
                             {g.name}
                           </button>
@@ -1325,9 +1890,11 @@ export default function App() {
             queue={downloadManager.queue}
             history={downloadManager.history}
             readyFiles={downloadManager.readyFiles}
+            savingStates={downloadManager.savingStates}
             onCancel={downloadManager.cancelDownload}
             onRetry={downloadManager.retryHistoryItem}
             onPlayHistory={handlePlayHistoryItem}
+            onSaveReadyFile={(rf) => void downloadManager.saveReadyFile(rf)}
             onRemoveHistory={downloadManager.removeHistoryItem}
             onClearHistory={downloadManager.clearHistory}
           />
@@ -1339,11 +1906,36 @@ export default function App() {
             <div className="space-y-1.5 border-b border-zinc-800/80 pb-6">
               <h1 className="text-2xl font-bold tracking-tight text-white">接続設定</h1>
               <p className="text-sm text-zinc-400 leading-relaxed">
-                njavtv.com 側の Cloudflare Managed Challenge を通過するために、外部公開済みの FlareSolverr エンドポイントや User-Agent を指定できます。
+                外部APIベースURL（任意）や、MissAV / Jable.tv / njavtv 側の Cloudflare Managed Challenge を通過するための FlareSolverr エンドポイント・User-Agent を指定できます。
               </p>
             </div>
 
-            <div className="rounded-xl border border-zinc-800/80 bg-[#141418] p-5 space-y-4">
+            <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-5 space-y-4">
+              <div className="space-y-2">
+                <label htmlFor="api-base-url" className="block text-sm font-medium text-zinc-200">
+                  外部プロキシAPIベースURL（空欄でローカルサーバーを使用）
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    id="api-base-url"
+                    type="url"
+                    value={config.apiBaseUrl}
+                    onChange={(e) =>
+                      setConfig((prev) => ({ ...prev, apiBaseUrl: e.target.value }))
+                    }
+                    placeholder="http://localhost:3000 (空欄時は同一オリジン)"
+                    className="flex-1 min-w-[240px] rounded-lg border border-zinc-800 bg-[#0A0D14] px-4 py-2.5 text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setConfig((prev) => ({ ...prev, apiBaseUrl: '' }))}
+                    className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 whitespace-nowrap"
+                  >
+                    ローカルAPIを使用
+                  </button>
+                </div>
+              </div>
+
               <div className="flex items-center justify-between text-sm">
                 <span className="text-zinc-300">サーバー環境変数 FLARESOLVERR_URL</span>
                 <span className="font-mono text-xs text-zinc-400">
@@ -1363,7 +1955,7 @@ export default function App() {
                     setConfig((prev) => ({ ...prev, flareSolverrUrl: e.target.value }))
                   }
                   placeholder="https://your-flaresolverr-tunnel.example.com/v1"
-                  className="w-full rounded-lg border border-zinc-800 bg-[#0A0A0C] px-4 py-2.5 text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                  className="w-full rounded-lg border border-zinc-800 bg-[#0A0D14] px-4 py-2.5 text-sm font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
                 />
                 <p className="text-xs text-zinc-500 leading-relaxed">
                   ローカル環境で実行する場合は <code className="font-mono text-zinc-300">.env</code> に <code className="font-mono text-zinc-300">FLARESOLVERR_URL=http://localhost:8191/v1</code> を設定して起動できます。
@@ -1382,7 +1974,7 @@ export default function App() {
                     setConfig((prev) => ({ ...prev, userAgent: e.target.value }))
                   }
                   placeholder="Mozilla/5.0 (Windows NT 10.0; Win64; x64)..."
-                  className="w-full rounded-lg border border-zinc-800 bg-[#0A0A0C] px-4 py-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                  className="w-full rounded-lg border border-zinc-800 bg-[#0A0D14] px-4 py-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
                 />
               </div>
 
@@ -1390,16 +1982,22 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    setActiveTab('genres');
-                    void loadGenres();
+                    setActiveTab('browse');
+                    ensureSiteLoaded(activeSite);
                   }}
                   className="rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 transition-colors whitespace-nowrap shrink-0"
                 >
-                  設定を適用してジャンルを再取得
+                  設定を適用して一覧へ戻る
                 </button>
                 <button
                   type="button"
-                  onClick={() => setConfig({ flareSolverrUrl: '', userAgent: '' })}
+                  onClick={() =>
+                    setConfig({
+                      apiBaseUrl: DEFAULT_WORKER_API_BASE,
+                      flareSolverrUrl: '',
+                      userAgent: '',
+                    })
+                  }
                   className="rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
                 >
                   リセット
@@ -1410,12 +2008,12 @@ export default function App() {
         )}
       </main>
 
-      {/* Background Download Mini Dock (visible across all other tabs) */}
+      {/* Background Download Mini Dock */}
       {activeTab !== 'downloads' &&
         (downloadManager.activeItem ||
-          (downloadManager.latestReadyHistoryItem && downloadManager.latestReadyFile)) && (
+          (downloadManager.latestReadyHistoryItem && latestReadyFile)) && (
           <div className="sticky bottom-3 z-30 mx-auto w-full max-w-[1440px] px-4 md:px-6 pointer-events-none">
-            <div className="pointer-events-auto ml-auto max-w-xl rounded-xl border border-zinc-800 bg-[#141418]/95 backdrop-blur-md p-3.5 shadow-2xl space-y-2">
+            <div className="pointer-events-auto ml-auto max-w-xl rounded-xl border border-zinc-800 bg-[#111520]/95 backdrop-blur-md p-3.5 shadow-2xl space-y-2">
               {downloadManager.activeItem ? (
                 <>
                   <div className="flex items-center justify-between gap-3 text-xs">
@@ -1494,25 +2092,45 @@ export default function App() {
                 </>
               ) : (
                 downloadManager.latestReadyHistoryItem &&
-                downloadManager.latestReadyFile && (
+                latestReadyFile && (
                   <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
                     <div className="min-w-0 flex-1">
                       <span className="text-emerald-300 font-medium">MP4完了: </span>
                       <span className="text-zinc-200 font-mono truncate">
-                        {downloadManager.latestReadyFile.filename}
+                        {latestReadyFile.filename}
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {latestSavingState?.status === 'saving' ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="inline-flex items-center gap-1 rounded-md bg-emerald-700/80 px-3 py-1.5 text-xs font-semibold text-white cursor-wait whitespace-nowrap"
+                        >
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          保存中 {latestSavingState.progress}%
+                        </button>
+                      ) : latestSavingState?.status === 'ready' && latestSavingState.blobUrl ? (
+                        <a
+                          href={latestSavingState.blobUrl}
+                          download={latestReadyFile.filename}
+                          className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          保存（再実行）
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void downloadManager.saveReadyFile(latestReadyFile)}
+                          className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          {latestSavingState?.status === 'done' ? '保存済み' : '保存'}
+                        </button>
+                      )}
                       <a
-                        href={downloadManager.latestReadyFile.fileUrl}
-                        download={downloadManager.latestReadyFile.filename}
-                        className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        保存
-                      </a>
-                      <a
-                        href={downloadManager.latestReadyFile.fileUrl}
+                        href={latestReadyFile.fileUrl}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-950/30 px-2.5 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-900/40 transition-colors whitespace-nowrap"

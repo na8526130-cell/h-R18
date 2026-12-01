@@ -12,16 +12,18 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { ReadyFileEntry } from '../hooks/useDownloadManager';
+import type { ReadyFileEntry, SaveFileState } from '../hooks/useDownloadManager';
 import type { DownloadHistoryItem, DownloadQueueItem } from '../types';
 
 interface DownloadsViewProps {
   queue: DownloadQueueItem[];
   history: DownloadHistoryItem[];
   readyFiles: Record<string, ReadyFileEntry>;
+  savingStates: Record<string, SaveFileState>;
   onCancel: (id: string) => void;
   onRetry: (item: DownloadHistoryItem) => void;
   onPlayHistory: (item: DownloadHistoryItem) => void;
+  onSaveReadyFile: (readyFile: ReadyFileEntry) => void;
   onRemoveHistory: (id: string) => void;
   onClearHistory: () => void;
 }
@@ -80,9 +82,11 @@ export function DownloadsView({
   queue,
   history,
   readyFiles,
+  savingStates,
   onCancel,
   onRetry,
   onPlayHistory,
+  onSaveReadyFile,
   onRemoveHistory,
   onClearHistory,
 }: DownloadsViewProps) {
@@ -289,6 +293,7 @@ export function DownloadsView({
           <div className="divide-y divide-zinc-800/80 rounded-xl border border-zinc-800/80 bg-[#141418]">
             {filteredHistory.map((item) => {
               const readyFile = readyFiles[item.id];
+              const savingState = savingStates[item.id];
               const canRetry = Boolean(item.m3u8Url || item.slug);
               const canPlay = Boolean(item.m3u8Url || item.slug);
 
@@ -349,19 +354,42 @@ export function DownloadsView({
                     {item.error && (
                       <p className="text-xs text-rose-300">{item.error}</p>
                     )}
+                    {savingState?.status === 'error' && savingState.error && (
+                      <p className="text-xs text-rose-300">{savingState.error}</p>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     {readyFile && item.status === 'completed' && (
                       <>
-                        <a
-                          href={readyFile.fileUrl}
-                          download={readyFile.filename}
-                          className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          保存
-                        </a>
+                        {savingState?.status === 'saving' ? (
+                          <button
+                            type="button"
+                            disabled
+                            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700/80 px-3 py-1.5 text-xs font-semibold text-white cursor-wait whitespace-nowrap shrink-0"
+                          >
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            保存中 {savingState.progress}%
+                          </button>
+                        ) : savingState?.status === 'ready' && savingState.blobUrl ? (
+                          <a
+                            href={savingState.blobUrl}
+                            download={readyFile.filename}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            再保存
+                          </a>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onSaveReadyFile(readyFile)}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            {savingState?.status === 'done' ? '保存済み' : '保存'}
+                          </button>
+                        )}
                         <a
                           href={readyFile.fileUrl}
                           target="_blank"

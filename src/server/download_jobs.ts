@@ -4,11 +4,15 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import muxjs from 'mux.js';
+import type { SourceSite } from '../types.ts';
 import { extractStreamsFromHtml } from './extractor.ts';
 import {
+  ALL_ALLOWED_SITE_HOSTS,
   bridgeFetchBinary,
   DEFAULT_USER_AGENT,
+  fetchSitePath,
   fetchTargetPage,
+  normalizeSourceSite,
 } from './fetcher.ts';
 import type { FetchPageOptions } from './fetcher.ts';
 import {
@@ -17,7 +21,20 @@ import {
   patchInitSegmentDuration,
   sequenceToIv,
 } from './hls_downloader.ts';
+import {
+  resolveStreamsVia123av,
+  resolveStreamsViaJavgg,
+  stripDisguisedPngHeader,
+} from './missav_resolver.ts';
 import { sanitizeSlug, validateExternalUrl } from './security.ts';
+import {
+  parseJableDetailFromHtml,
+  parseNijigazoDetailFromHtml,
+  parsePornhubDetailFromHtml,
+  parseTwrankDetailFromHtml,
+  parseXszavDetailFromHtml,
+  parseXvideosDetailFromHtml,
+} from './site_parsers.ts';
 
 const JOBS_DIR = path.join(os.tmpdir(), 'streamlens_jobs');
 const MAX_COMPLETED_FILES = 6;
@@ -39,6 +56,8 @@ export interface PublicDownloadJob {
   title: string;
   code: string;
   slug?: string;
+  site?: SourceSite;
+  pageUrl?: string;
   m3u8Url: string;
   qualityLabel: string;
   filename: string;
@@ -64,6 +83,8 @@ interface InternalDownloadJob extends PublicDownloadJob {
 export interface CreateDownloadJobInput {
   m3u8Url?: string;
   slug?: string;
+  site?: SourceSite;
+  pageUrl?: string;
   title?: string;
   code?: string;
   qualityLabel?: string;
@@ -137,6 +158,8 @@ function toPublicJob(job: InternalDownloadJob): PublicDownloadJob {
     title: job.title,
     code: job.code,
     slug: job.slug,
+    site: job.site,
+    pageUrl: job.pageUrl,
     m3u8Url: job.m3u8Url,
     qualityLabel: job.qualityLabel,
     filename: job.filename,
@@ -173,18 +196,80 @@ async function pruneOldCompletedFiles(): Promise<void> {
   }
 }
 
+function buildHeadersForUrl(u: string, ua: string): Record<string, string> {
+  const h: Record<string, string> = {
+    'User-Agent': ua,
+    Accept: '*/*',
+  };
+  try {
+    const host = new URL(u).hostname.toLowerCase();
+    if (host.includes('surrit.com') || host.includes('nineyu.com') || host.includes('njavtv.com')) {
+      h.Referer = 'https://njavtv.com/';
+      h.Origin = 'https://njavtv.com';
+    } else if (host.includes('missav')) {
+      h.Referer = 'https://missav.ws/';
+      h.Origin = 'https://missav.ws';
+    } else if (host.includes('xvideos')) {
+      h.Referer = 'https://www.xvideos.com/';
+      h.Origin = 'https://www.xvideos.com';
+    } else if (host.includes('jable.tv')) {
+      h.Referer = 'https://jable.tv/';
+      h.Origin = 'https://jable.tv';
+    } else if (host.includes('xsz-av.com')) {
+      h.Referer = 'https://jp.xsz-av.com/';
+      h.Origin = 'https://jp.xsz-av.com';
+    } else if (host.includes('niji-gazo.com')) {
+      h.Referer = 'https://niji-gazo.com/';
+      h.Origin = 'https://niji-gazo.com';
+    } else if (host.includes('phncdn') || host.includes('pornhub')) {
+      h.Referer = 'https://jp.pornhub.com/';
+      h.Origin = 'https://jp.pornhub.com';
+    } else if (host.includes('twrank') || host.includes('twimg')) {
+      h.Referer = 'https://twrank.net/';
+      h.Origin = 'https://twrank.net';
+    } else if (
+      host.includes('f4splay') ||
+      host.includes('f4stream') ||
+      host.includes('f4jav') ||
+      host.includes('.f4s.') ||
+      host.endsWith('.f4s.top') ||
+      host === 'f4s.top'
+    ) {
+      h.Referer = 'https://f4jav.xyz/';
+      h.Origin = 'https://f4jav.xyz';
+    } else if (host.includes('earnvid') || host.includes('streamhg')) {
+      h.Referer = `https://${host}/`;
+      h.Origin = `https://${host}`;
+    } else if (
+      host.includes('sadie-shop') ||
+      host.includes('skylar-shop') ||
+      host.includes('wildfreespirit') ||
+      host.includes('deepfreespace') ||
+      host.includes('parker-shop') ||
+      host.includes('hannah-store') ||
+      host.includes('strongtrueheart') ||
+      /\/oo\d+\//i.test(u)
+    ) {
+      h.Referer = 'https://sadie-shop.site/';
+      h.Origin = 'https://sadie-shop.site';
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return h;
+}
+
 async function runJob(job: InternalDownloadJob): Promise<void> {
   const controller = new AbortController();
   job.abortController = controller;
   const signal = controller.signal;
 
+  const jobSite = normalizeSourceSite(job.site);
   const ua = job.fetchOpts.userAgent?.trim() || DEFAULT_USER_AGENT;
-  const reqHeaders = {
-    'User-Agent': ua,
-    Referer: 'https://njavtv.com/',
-    Origin: 'https://njavtv.com',
-    Accept: '*/*',
-  };
+  let reqHeaders = buildHeadersForUrl(
+    job.m3u8Url || job.pageUrl || (jobSite === 'missav' ? 'https://missav.ws/' : 'https://njavtv.com/'),
+    ua,
+  );
 
   await fsp.mkdir(JOBS_DIR, { recursive: true });
   const partPath = path.join(JOBS_DIR, `${job.id}.mp4.part`);
@@ -195,19 +280,116 @@ async function runJob(job: InternalDownloadJob): Promise<void> {
     let targetUrl = job.m3u8Url;
 
     if (!targetUrl) {
-      if (!job.slug) {
-        throw new Error('ストリームURLまたは動画スラッグが指定されていません');
-      }
       job.status = 'resolving';
-      const slug = sanitizeSlug(job.slug);
-      const pageRes = await fetchTargetPage(`https://njavtv.com/ja/${slug}`, job.fetchOpts);
-      if (!pageRes.ok) {
-        throw new Error(pageRes.error || '動画ページの取得に失敗しました');
+      let resolveTargetUrl = '';
+      let pageRes;
+      if (job.pageUrl) {
+        const validatedPage = await validateExternalUrl(job.pageUrl, {
+          allowedHosts: ALL_ALLOWED_SITE_HOSTS,
+          requireHttps: true,
+        });
+        resolveTargetUrl = validatedPage.toString();
+        const directRes = await fetchTargetPage(resolveTargetUrl, job.fetchOpts);
+        if (!directRes.ok && job.slug && validatedPage.hostname.toLowerCase().includes('missav')) {
+          pageRes = await fetchSitePath(
+            'missav',
+            `/ja/${encodeURIComponent(sanitizeSlug(job.slug))}`,
+            job.fetchOpts,
+          );
+        } else {
+          pageRes = directRes;
+        }
+      } else if (job.slug) {
+        const slug = sanitizeSlug(job.slug);
+        resolveTargetUrl =
+          jobSite === 'missav'
+            ? `https://missav.ws/ja/${encodeURIComponent(slug)}`
+            : `https://njavtv.com/ja/${encodeURIComponent(slug)}`;
+        pageRes = await fetchSitePath(
+          jobSite,
+          `/ja/${encodeURIComponent(slug)}`,
+          job.fetchOpts,
+        );
+      } else {
+        throw new Error('ストリームURLまたは動画ページ情報が指定されていません');
       }
-      const detail = extractStreamsFromHtml(pageRes.html, pageRes.finalUrl);
+
+      const jobBridgeText = async (u: string, hdrs: Record<string, string> = {}) => {
+        const r = await bridgeFetchBinary(u, { 'User-Agent': ua, ...hdrs }, { timeoutSec: 12, maxBytes: 4 * 1024 * 1024 });
+        return { ok: r.ok, status: r.status, text: r.buffer.toString('utf8'), finalUrl: r.finalUrl };
+      };
+
+      let detail;
+      if (!pageRes.ok) {
+        const pageHost = resolveTargetUrl ? new URL(resolveTargetUrl).hostname.toLowerCase() : '';
+        if (
+          pageHost.includes('jable.tv') ||
+          pageHost.includes('xsz-av.com') ||
+          pageHost.includes('missav.') ||
+          pageHost.includes('njavtv.')
+        ) {
+          const slugCandidate =
+            job.code || job.slug || resolveTargetUrl.split('/').filter(Boolean).pop() || '';
+          const [avRes, javggRes] = await Promise.all([
+            resolveStreamsVia123av(slugCandidate, jobBridgeText),
+            resolveStreamsViaJavgg(slugCandidate, jobBridgeText),
+          ]);
+          const fallbackStreams = [...avRes.streams, ...javggRes.streams];
+          if (fallbackStreams.length > 0) {
+            detail = {
+              slug: slugCandidate,
+              code: job.code || slugCandidate.toUpperCase(),
+              title: job.title || slugCandidate,
+              poster: '',
+              duration: '',
+              releaseDate: '',
+              actresses: [],
+              genres: [],
+              maker: '',
+              description: '',
+              sourceUrl: resolveTargetUrl,
+              streams: fallbackStreams,
+            };
+          } else {
+            throw new Error(pageRes.error || '動画ページの取得に失敗しました');
+          }
+        } else {
+          throw new Error(pageRes.error || '動画ページの取得に失敗しました');
+        }
+      } else {
+        const finalHost = new URL(pageRes.finalUrl).hostname.toLowerCase();
+        if (finalHost.includes('twrank.net')) {
+          detail = parseTwrankDetailFromHtml(pageRes.html, pageRes.finalUrl);
+        } else if (finalHost.includes('pornhub.com')) {
+          detail = parsePornhubDetailFromHtml(pageRes.html, pageRes.finalUrl);
+          for (let attempt = 0; attempt < 6; attempt++) {
+            const cand = detail.streams[0];
+            if (!cand || !cand.url.includes('hv-h.phncdn.com')) break;
+            const probe = await bridgeFetchBinary(cand.url, buildHeadersForUrl(cand.url, ua), {
+              timeoutSec: 6,
+              maxBytes: 512 * 1024,
+            });
+            if (probe.ok) break;
+            const retryPage = await fetchTargetPage(pageRes.finalUrl, job.fetchOpts);
+            if (!retryPage.ok) break;
+            detail = parsePornhubDetailFromHtml(retryPage.html, retryPage.finalUrl);
+          }
+        } else if (finalHost.includes('xvideos.com')) {
+          detail = parseXvideosDetailFromHtml(pageRes.html, pageRes.finalUrl);
+        } else if (finalHost.includes('jable.tv')) {
+          detail = parseJableDetailFromHtml(pageRes.html, pageRes.finalUrl);
+        } else if (finalHost.includes('xsz-av.com')) {
+          detail = parseXszavDetailFromHtml(pageRes.html, pageRes.finalUrl);
+        } else if (finalHost.includes('niji-gazo.com')) {
+          detail = parseNijigazoDetailFromHtml(pageRes.html, pageRes.finalUrl).video;
+        } else {
+          detail = extractStreamsFromHtml(pageRes.html, pageRes.finalUrl);
+        }
+      }
+
       const primary = detail.streams[0];
       if (!primary?.url) {
-        throw new Error('抽出可能な .m3u8 ストリームが見つかりませんでした');
+        throw new Error('抽出可能なストリームが見つかりませんでした');
       }
       targetUrl = primary.url;
       job.m3u8Url = targetUrl;
@@ -222,15 +404,16 @@ async function runJob(job: InternalDownloadJob): Promise<void> {
     job.status = 'preparing';
     const validated = await validateExternalUrl(targetUrl);
     targetUrl = validated.toString();
+    reqHeaders = buildHeadersForUrl(targetUrl, ua);
 
-    // Direct MP4 case
+    // Direct MP4 case (e.g. Twrank / XVideos / direct MP4 URL)
     if (/\.mp4(\?|$)/i.test(validated.pathname)) {
       const startTime = performance.now();
       const mp4Res = await bridgeFetchBinary(targetUrl, reqHeaders, {
-        timeoutSec: 30,
-        maxBytes: 25 * 1024 * 1024,
+        timeoutSec: 60,
+        maxBytes: 150 * 1024 * 1024,
       });
-      if (!mp4Res.ok) {
+      if (!mp4Res.ok || mp4Res.buffer.length === 0) {
         throw new Error(`MP4取得失敗: HTTP ${mp4Res.status}`);
       }
       await fsp.writeFile(finalPath, mp4Res.buffer);
@@ -314,12 +497,13 @@ async function runJob(job: InternalDownloadJob): Promise<void> {
           if (!segRes.ok || segRes.buffer.length === 0) {
             throw new Error(`セグメント取得失敗 (${seg.sequence + 1}): HTTP ${segRes.status}`);
           }
-          let data = segRes.buffer;
+          let data = stripDisguisedPngHeader(segRes.buffer).buffer;
           if (seg.key) {
             const keyBuf = await getAesKey(seg.key.uri);
             const iv = seg.key.iv ?? sequenceToIv(seg.sequence);
             const decipher = crypto.createDecipheriv('aes-128-cbc', keyBuf, iv);
             data = Buffer.concat([decipher.update(data), decipher.final()]);
+            data = stripDisguisedPngHeader(data).buffer;
           }
           return data;
         } catch (err) {
@@ -515,14 +699,26 @@ export async function createDownloadJob(
 ): Promise<{ added: boolean; job: PublicDownloadJob }> {
   const trimmedUrl = (input.m3u8Url ?? '').trim();
   const trimmedSlug = (input.slug ?? '').trim();
+  const trimmedPageUrl = (input.pageUrl ?? '').trim();
 
   if (trimmedUrl) {
     await validateExternalUrl(trimmedUrl);
-  } else if (trimmedSlug) {
-    sanitizeSlug(trimmedSlug);
-  } else {
-    throw new Error('url または slug を指定してください');
   }
+  if (trimmedPageUrl) {
+    await validateExternalUrl(trimmedPageUrl, {
+      allowedHosts: ALL_ALLOWED_SITE_HOSTS,
+      requireHttps: true,
+    });
+  }
+  if (!trimmedUrl && !trimmedPageUrl) {
+    if (trimmedSlug) {
+      sanitizeSlug(trimmedSlug);
+    } else {
+      throw new Error('url または slug を指定してください');
+    }
+  }
+
+  const jobSite = normalizeSourceSite(input.site);
 
   const existing = jobs.find((j) => {
     const isActive =
@@ -533,7 +729,16 @@ export async function createDownloadJob(
       j.status === 'finalizing';
     if (!isActive) return false;
     if (trimmedUrl && j.m3u8Url === trimmedUrl) return true;
-    if (!trimmedUrl && trimmedSlug && j.slug === trimmedSlug) return true;
+    if (!trimmedUrl && trimmedPageUrl && j.pageUrl === trimmedPageUrl) return true;
+    if (
+      !trimmedUrl &&
+      !trimmedPageUrl &&
+      trimmedSlug &&
+      j.slug === trimmedSlug &&
+      normalizeSourceSite(j.site) === jobSite
+    ) {
+      return true;
+    }
     return false;
   });
 
@@ -551,6 +756,8 @@ export async function createDownloadJob(
     title: input.title?.trim() || input.code?.trim() || '動画',
     code: input.code?.trim() || 'VIDEO',
     slug: trimmedSlug || undefined,
+    site: jobSite,
+    pageUrl: trimmedPageUrl || undefined,
     m3u8Url: trimmedUrl,
     qualityLabel: input.qualityLabel?.trim() || '最高画質',
     filename,
@@ -565,7 +772,6 @@ export async function createDownloadJob(
   };
 
   jobs.unshift(newJob);
-  // Keep job list bounded in memory
   if (jobs.length > 80) {
     const removed = jobs.splice(80);
     for (const old of removed) {
@@ -583,7 +789,6 @@ export async function createDownloadJob(
 }
 
 export function listDownloadJobs(): PublicDownloadJob[] {
-  // Return queued/active jobs in FIFO order, finished jobs in reverse chronological order
   const activeOrQueued = jobs
     .filter(
       (j) =>

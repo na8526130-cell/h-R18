@@ -14,8 +14,13 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { EnqueueDownloadInput, ReadyFileEntry } from '../hooks/useDownloadManager';
-import type { DownloadQueueItem, ExtractedStream } from '../types';
+import type {
+  EnqueueDownloadInput,
+  ReadyFileEntry,
+  SaveFileState,
+} from '../hooks/useDownloadManager';
+import type { DownloadQueueItem, ExtractedStream, SourceSite } from '../types';
+import { buildApiUrl, DEFAULT_WORKER_API_BASE } from '../utils/apiBase';
 
 interface HlsPlayerProps {
   streams: ExtractedStream[];
@@ -23,11 +28,17 @@ interface HlsPlayerProps {
   title?: string;
   code?: string;
   slug?: string;
+  site?: SourceSite;
+  pageUrl?: string;
   filenameBase?: string;
+  apiBaseUrl?: string;
+  buildHeaders?: () => Record<string, string>;
   queue: DownloadQueueItem[];
   readyFileForCurrent?: ReadyFileEntry | null;
+  savingStateForCurrent?: SaveFileState | null;
   onEnqueueDownload: (input: EnqueueDownloadInput) => void;
   onCancelDownload: (id: string) => void;
+  onSaveReadyFile: (readyFile: ReadyFileEntry) => void;
   onOpenDownloadsTab: () => void;
 }
 
@@ -42,11 +53,11 @@ type PlayerEngine = 'hls' | 'html5';
 const SAFE_BASE64_IMAGE_RE =
   /^data:image\/(jpeg|jpg|png|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/i;
 
-function resolvePosterSrc(poster?: string): string | undefined {
+function resolvePosterSrc(poster?: string, apiBaseUrl = ''): string | undefined {
   if (!poster) return undefined;
   if (SAFE_BASE64_IMAGE_RE.test(poster)) return poster;
   if (poster.startsWith('https://') || poster.startsWith('http://')) {
-    return `/api/image-proxy?url=${encodeURIComponent(poster)}`;
+    return buildApiUrl(`/api/image-proxy?url=${encodeURIComponent(poster)}`, apiBaseUrl);
   }
   return undefined;
 }
@@ -79,11 +90,17 @@ export function HlsPlayer({
   title,
   code,
   slug,
+  site,
+  pageUrl,
   filenameBase,
+  apiBaseUrl = DEFAULT_WORKER_API_BASE,
+  buildHeaders,
   queue,
   readyFileForCurrent,
+  savingStateForCurrent,
   onEnqueueDownload,
   onCancelDownload,
+  onSaveReadyFile,
   onOpenDownloadsTab,
 }: HlsPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -108,14 +125,21 @@ export function HlsPlayer({
   const playbackUrl = useMemo(() => {
     if (!activeStream) return '';
     if (!useProxy) return activeStream.url;
-    return `/api/hls-proxy?url=${encodeURIComponent(activeStream.url)}`;
-  }, [activeStream, useProxy]);
+    const refParam = activeStream.referer ? `&ref=${encodeURIComponent(activeStream.referer)}` : '';
+    return buildApiUrl(
+      `/api/hls-proxy?url=${encodeURIComponent(activeStream.url)}${refParam}`,
+      apiBaseUrl,
+    );
+  }, [activeStream, useProxy, apiBaseUrl]);
 
-  const safePoster = useMemo(() => resolvePosterSrc(poster), [poster]);
+  const safePoster = useMemo(
+    () => resolvePosterSrc(poster, apiBaseUrl),
+    [poster, apiBaseUrl],
+  );
 
   useEffect(() => {
     setSelectedStreamIndex(0);
-    setEngine('hls');
+    setEngine(streams[0]?.type === 'mp4' ? 'html5' : 'hls');
   }, [streams]);
 
   useEffect(() => {
@@ -126,9 +150,21 @@ export function HlsPlayer({
     }
 
     setDownloadTargetUrl(activeStream.url);
-    let cancelled = false;
+    if (activeStream.type === 'mp4') {
+      setVariants([]);
+      setEngine('html5');
+      return;
+    }
 
-    fetch(`/api/hls-variants?url=${encodeURIComponent(activeStream.url)}`)
+    let cancelled = false;
+    const refParam = activeStream.referer ? `&ref=${encodeURIComponent(activeStream.referer)}` : '';
+    fetch(
+      buildApiUrl(
+        `/api/hls-variants?url=${encodeURIComponent(activeStream.url)}${refParam}`,
+        apiBaseUrl,
+      ),
+      { headers: buildHeaders?.() },
+    )
       .then((r) => r.json())
       .then((data: { ok?: boolean; variants?: HlsVariantOption[] }) => {
         if (cancelled) return;
@@ -145,7 +181,7 @@ export function HlsPlayer({
     return () => {
       cancelled = true;
     };
-  }, [activeStream]);
+  }, [activeStream, apiBaseUrl, buildHeaders]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -264,6 +300,8 @@ export function HlsPlayer({
       title: title || filenameBase || '動画',
       code: code || filenameBase || 'VIDEO',
       slug,
+      site,
+      pageUrl,
       thumbnail: poster,
       m3u8Url: effectiveTargetUrl,
       qualityLabel,
@@ -279,7 +317,7 @@ export function HlsPlayer({
 
   const handleReload = () => {
     setErrorMessage('');
-    if (engine === 'hls' && hlsRef.current && playbackUrl) {
+    if (engine === 'hls' && activeStream?.type !== 'mp4' && hlsRef.current && playbackUrl) {
       setStatusMessage('再接続中...');
       hlsRef.current.loadSource(playbackUrl);
     } else if (videoRef.current && playbackUrl) {
@@ -311,11 +349,11 @@ export function HlsPlayer({
 
   if (!activeStream) {
     return (
-      <div className="aspect-video w-full rounded-xl border border-zinc-800/80 bg-[#111115] flex flex-col items-center justify-center p-8 text-center">
+      <div className="aspect-video w-full rounded-xl border border-zinc-800/80 bg-[#111520] flex flex-col items-center justify-center p-8 text-center">
         <Play className="w-10 h-10 text-zinc-600 mb-3" />
         <p className="text-base font-medium text-zinc-200">再生可能なストリームが未選択です</p>
         <p className="text-sm text-zinc-500 mt-1 max-w-md">
-          ジャンル一覧・検索から動画を選ぶか、URL・HTML抽出タブから .m3u8 URL を読み込んでください。
+          動画一覧・検索から動画を選ぶか、上部の入力欄から .m3u8 / .mp4 URL を読み込んでください。
         </p>
       </div>
     );
@@ -378,11 +416,11 @@ export function HlsPlayer({
       )}
 
       {/* Player Control Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-800/80 bg-[#141418] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-800/80 bg-[#111520] px-4 py-3">
         <div className="flex flex-wrap items-center gap-3">
-          {/* Playback Engine Selector: Default HLS, selectable HTML5 */}
+          {/* Playback Engine Selector: HLS or HTML5 */}
           <div
-            className="inline-flex items-center rounded-lg border border-zinc-700/80 bg-[#0A0A0C] p-0.5"
+            className="inline-flex items-center rounded-lg border border-zinc-700/80 bg-[#0A0D14] p-0.5"
             role="group"
             aria-label="再生エンジン選択"
           >
@@ -515,7 +553,7 @@ export function HlsPlayer({
       </div>
 
       {/* MP4 Background Queue & Download Strip */}
-      <div className="rounded-xl border border-zinc-800/80 bg-[#141418] p-4 space-y-3">
+      <div className="rounded-xl border border-zinc-800/80 bg-[#111520] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="text-xs font-medium text-zinc-300 whitespace-nowrap">
@@ -615,7 +653,7 @@ export function HlsPlayer({
               />
             </div>
             <p className="text-[11px] text-zinc-400">
-              別タブで検索やジャンル閲覧、他の動画の再生をしてもバックグラウンドでダウンロードを継続します。
+              別タブで検索やサイト閲覧、他の動画の再生をしてもバックグラウンドでダウンロードを継続します。
             </p>
           </div>
         )}
@@ -631,29 +669,63 @@ export function HlsPlayer({
 
         {/* Ready-to-save MP4 button for current video */}
         {readyFileForCurrent && !matchingQueueItem && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-950/25 px-3.5 py-2.5 text-xs">
-            <span className="text-emerald-200">
-              MP4の準備が完了しました（{formatBytes(readyFileForCurrent.sizeBytes)}）
-            </span>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <a
-                href={readyFileForCurrent.fileUrl}
-                download={readyFileForCurrent.filename}
-                className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                {readyFileForCurrent.filename} を保存
-              </a>
-              <a
-                href={readyFileForCurrent.fileUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-950/40 px-2.5 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-900/40 transition-colors whitespace-nowrap shrink-0"
-              >
-                <ExternalLink className="w-3 h-3" />
-                別タブ保存
-              </a>
+          <div className="space-y-2 rounded-lg border border-emerald-500/30 bg-emerald-950/25 px-3.5 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="text-emerald-200">
+                MP4の準備が完了しました（{formatBytes(readyFileForCurrent.sizeBytes)}）
+              </span>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {savingStateForCurrent?.status === 'saving' ? (
+                  <button
+                    type="button"
+                    disabled
+                    className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700/80 px-3 py-1.5 text-xs font-semibold text-white cursor-wait whitespace-nowrap shrink-0"
+                  >
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    保存中 {savingStateForCurrent.progress}%
+                  </button>
+                ) : savingStateForCurrent?.status === 'ready' && savingStateForCurrent.blobUrl ? (
+                  <a
+                    href={savingStateForCurrent.blobUrl}
+                    download={readyFileForCurrent.filename}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {readyFileForCurrent.filename} を保存（再実行）
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onSaveReadyFile(readyFileForCurrent)}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {savingStateForCurrent?.status === 'done'
+                      ? `${readyFileForCurrent.filename} 保存済み`
+                      : `${readyFileForCurrent.filename} を保存`}
+                  </button>
+                )}
+
+                <a
+                  href={readyFileForCurrent.fileUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-950/40 px-2.5 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-900/40 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  別タブ保存
+                </a>
+              </div>
             </div>
+
+            {savingStateForCurrent?.status === 'ready' && (
+              <p className="text-[11px] text-emerald-300/90">
+                自動保存が始まらない場合は「{readyFileForCurrent.filename} を保存（再実行）」または「別タブ保存」を押してください。
+              </p>
+            )}
+            {savingStateForCurrent?.status === 'error' && savingStateForCurrent.error && (
+              <p className="text-[11px] text-rose-300">{savingStateForCurrent.error}</p>
+            )}
           </div>
         )}
       </div>

@@ -1,14 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { DownloadHistoryItem, DownloadQueueItem } from '../types';
-import { isAppleMobileBrowser, sanitizeMp4Filename } from '../utils/mp4Downloader';
+import type { DownloadHistoryItem, DownloadQueueItem, SourceSite } from '../types';
+import { buildApiUrl, DEFAULT_WORKER_API_BASE } from '../utils/apiBase';
+import {
+  isAppleMobileBrowser,
+  sanitizeMp4Filename,
+  triggerBlobDownload,
+} from '../utils/mp4Downloader';
 
 const HISTORY_STORAGE_KEY = 'streamlens_download_history_v1';
 const MAX_HISTORY_ITEMS = 80;
+const SAVE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB chunks stay well under proxy/Cloud Run limits
 
 export interface EnqueueDownloadInput {
   title: string;
   code: string;
   slug?: string;
+  site?: SourceSite;
+  pageUrl?: string;
   thumbnail?: string;
   m3u8Url?: string;
   qualityLabel?: string;
@@ -16,9 +24,17 @@ export interface EnqueueDownloadInput {
 }
 
 export interface ReadyFileEntry {
+  id: string;
   fileUrl: string;
   filename: string;
   sizeBytes: number;
+}
+
+export interface SaveFileState {
+  status: 'saving' | 'ready' | 'done' | 'error';
+  progress: number;
+  blobUrl?: string;
+  error?: string;
 }
 
 interface ServerJobDto {
@@ -26,6 +42,8 @@ interface ServerJobDto {
   title: string;
   code: string;
   slug?: string;
+  site?: SourceSite;
+  pageUrl?: string;
   m3u8Url: string;
   qualityLabel: string;
   filename: string;
@@ -98,21 +116,46 @@ function triggerHttpFileDownload(fileUrl: string, filename: string): void {
   }, 5000);
 }
 
-export function useDownloadManager(buildHeaders: () => Record<string, string>) {
+export function useDownloadManager(
+  buildHeaders: () => Record<string, string>,
+  enabled = true,
+  apiBaseUrl: string = DEFAULT_WORKER_API_BASE,
+) {
   const [queue, setQueue] = useState<DownloadQueueItem[]>([]);
   const [history, setHistory] = useState<DownloadHistoryItem[]>(loadInitialHistory);
   const [readyFiles, setReadyFiles] = useState<Record<string, ReadyFileEntry>>({});
+  const [savingStates, setSavingStates] = useState<Record<string, SaveFileState>>({});
   const [latestReadyId, setLatestReadyId] = useState<string | null>(null);
 
   const buildHeadersRef = useRef(buildHeaders);
   buildHeadersRef.current = buildHeaders;
 
+  const apiBaseRef = useRef(apiBaseUrl);
+  apiBaseRef.current = apiBaseUrl;
+
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+
   const seenFinishedIdsRef = useRef<Set<string>>(new Set());
   const autoTriggeredIdsRef = useRef<Set<string>>(new Set());
+  const blobUrlsRef = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    const urlsMap = blobUrlsRef.current;
+    return () => {
+      for (const url of Object.values(urlsMap)) {
+        URL.revokeObjectURL(url);
+      }
+    };
+  }, []);
 
   const syncServerJobs = useCallback(async () => {
+    if (!enabledRef.current) return;
+    const base = apiBaseRef.current;
     try {
-      const res = await fetch('/api/download-jobs');
+      const res = await fetch(buildApiUrl('/api/download-jobs', base), {
+        headers: buildHeadersRef.current(),
+      });
       if (!res.ok) return;
       const data = (await res.json()) as { ok?: boolean; jobs?: ServerJobDto[] };
       if (!data.ok || !Array.isArray(data.jobs)) return;
@@ -129,6 +172,8 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
             title: job.title,
             code: job.code,
             slug: job.slug,
+            site: job.site,
+            pageUrl: job.pageUrl,
             m3u8Url: job.m3u8Url,
             qualityLabel: job.qualityLabel,
             filename: job.filename,
@@ -145,9 +190,11 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
           continue;
         }
 
-        if (job.status === 'completed' && job.fileReady && job.fileUrl) {
+        const resolvedFileUrl = job.fileUrl ? buildApiUrl(job.fileUrl, base) : undefined;
+        if (job.status === 'completed' && job.fileReady && resolvedFileUrl) {
           nextReadyFiles[job.id] = {
-            fileUrl: job.fileUrl,
+            id: job.id,
+            fileUrl: resolvedFileUrl,
             filename: job.filename,
             sizeBytes: job.sizeBytes ?? job.downloadedBytes,
           };
@@ -167,6 +214,8 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
             title: job.title,
             code: job.code,
             slug: job.slug,
+            site: job.site,
+            pageUrl: job.pageUrl,
             m3u8Url: job.m3u8Url,
             qualityLabel: job.qualityLabel,
             filename: job.filename,
@@ -177,12 +226,12 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
             completedAt: job.completedAt ?? Date.now(),
           });
 
-          if (job.status === 'completed' && job.fileReady && job.fileUrl) {
+          if (job.status === 'completed' && job.fileReady && resolvedFileUrl) {
             newestCompletedId = job.id;
             if (!isAppleMobileBrowser() && !autoTriggeredIdsRef.current.has(job.id)) {
               autoTriggeredIdsRef.current.add(job.id);
               try {
-                triggerHttpFileDownload(job.fileUrl, job.filename);
+                triggerHttpFileDownload(resolvedFileUrl, job.filename);
               } catch {
                 // Manual save buttons remain available
               }
@@ -213,26 +262,26 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
     }
   }, []);
 
-  // Initial sync on mount
   useEffect(() => {
+    if (!enabled) return;
     void syncServerJobs();
-  }, [syncServerJobs]);
+  }, [syncServerJobs, enabled, apiBaseUrl]);
 
-  // Poll rapidly only while active/queued jobs exist
   useEffect(() => {
-    if (queue.length === 0) return;
+    if (!enabled || queue.length === 0) return;
     const timer = window.setInterval(() => {
       void syncServerJobs();
     }, 450);
     return () => {
       window.clearInterval(timer);
     };
-  }, [queue.length, syncServerJobs]);
+  }, [enabled, queue.length, syncServerJobs]);
 
   const enqueueDownload = useCallback(
     (input: EnqueueDownloadInput): { added: boolean; id: string } => {
       const trimmedUrl = (input.m3u8Url || '').trim();
       const trimmedSlug = (input.slug || '').trim();
+      const trimmedPageUrl = (input.pageUrl || '').trim();
 
       const tempId =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -244,6 +293,8 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
         title: input.title || input.code || '動画',
         code: input.code || 'VIDEO',
         slug: trimmedSlug || undefined,
+        site: input.site,
+        pageUrl: trimmedPageUrl || undefined,
         thumbnail: input.thumbnail,
         m3u8Url: trimmedUrl,
         qualityLabel: input.qualityLabel || '最高画質',
@@ -262,14 +313,19 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
         const dup = prev.some(
           (item) =>
             (trimmedUrl && item.m3u8Url === trimmedUrl) ||
-            (!trimmedUrl && trimmedSlug && item.slug === trimmedSlug),
+            (!trimmedUrl && trimmedPageUrl && item.pageUrl === trimmedPageUrl) ||
+            (!trimmedUrl &&
+              !trimmedPageUrl &&
+              trimmedSlug &&
+              item.slug === trimmedSlug &&
+              (item.site ?? 'njavtv') === (input.site ?? 'njavtv')),
         );
         return dup ? prev : [...prev, optimisticItem];
       });
 
       void (async () => {
         try {
-          const res = await fetch('/api/download-jobs', {
+          const res = await fetch(buildApiUrl('/api/download-jobs', apiBaseRef.current), {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -278,6 +334,8 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
             body: JSON.stringify({
               m3u8Url: trimmedUrl || undefined,
               slug: trimmedSlug || undefined,
+              site: input.site,
+              pageUrl: trimmedPageUrl || undefined,
               title: input.title,
               code: input.code,
               qualityLabel: input.qualityLabel,
@@ -297,6 +355,8 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
               title: optimisticItem.title,
               code: optimisticItem.code,
               slug: optimisticItem.slug,
+              site: optimisticItem.site,
+              pageUrl: optimisticItem.pageUrl,
               m3u8Url: optimisticItem.m3u8Url,
               qualityLabel: optimisticItem.qualityLabel,
               filename: optimisticItem.filename,
@@ -321,9 +381,13 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
   const cancelDownload = useCallback(
     (id: string) => {
       setQueue((prev) => prev.filter((item) => item.id !== id));
-      void fetch(`/api/download-jobs/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-      }).then(() => syncServerJobs());
+      void fetch(
+        buildApiUrl(`/api/download-jobs/${encodeURIComponent(id)}`, apiBaseRef.current),
+        {
+          method: 'DELETE',
+          headers: buildHeadersRef.current(),
+        },
+      ).then(() => syncServerJobs());
     },
     [syncServerJobs],
   );
@@ -334,6 +398,8 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
         title: entry.title,
         code: entry.code,
         slug: entry.slug,
+        site: entry.site,
+        pageUrl: entry.pageUrl,
         m3u8Url: entry.m3u8Url,
         qualityLabel: entry.qualityLabel,
         filenameBase: entry.filename,
@@ -350,27 +416,206 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
       delete copy[id];
       return copy;
     });
+    if (blobUrlsRef.current[id]) {
+      URL.revokeObjectURL(blobUrlsRef.current[id]);
+      delete blobUrlsRef.current[id];
+    }
+    setSavingStates((prev) => {
+      if (!prev[id]) return prev;
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
     setHistory((prev) => {
       const next = prev.filter((item) => item.id !== id);
       saveHistoryToStorage(next);
       return next;
     });
-    void fetch(`/api/download-jobs/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
+    void fetch(
+      buildApiUrl(`/api/download-jobs/${encodeURIComponent(id)}`, apiBaseRef.current),
+      {
+        method: 'DELETE',
+        headers: buildHeadersRef.current(),
+      },
+    );
   }, []);
 
   const clearHistory = useCallback(() => {
     setLatestReadyId(null);
     setReadyFiles({});
+    for (const url of Object.values(blobUrlsRef.current)) {
+      URL.revokeObjectURL(url);
+    }
+    blobUrlsRef.current = {};
+    setSavingStates({});
     setHistory([]);
     saveHistoryToStorage([]);
-    void fetch('/api/download-jobs', { method: 'DELETE' });
+    void fetch(buildApiUrl('/api/download-jobs', apiBaseRef.current), {
+      method: 'DELETE',
+      headers: buildHeadersRef.current(),
+    });
   }, []);
 
   const dismissLatestReady = useCallback(() => {
     setLatestReadyId(null);
   }, []);
+
+  const saveReadyFile = useCallback(
+    async (readyFile: ReadyFileEntry) => {
+      const id = readyFile.id;
+      const existingBlob = blobUrlsRef.current[id];
+      if (existingBlob) {
+        triggerBlobDownload(existingBlob, readyFile.filename);
+        return;
+      }
+
+      setSavingStates((prev) => {
+        if (prev[id]?.status === 'saving') return prev;
+        return { ...prev, [id]: { status: 'saving', progress: 0 } };
+      });
+
+      try {
+        const headRes = await fetch(readyFile.fileUrl, { method: 'HEAD' });
+        if (!headRes.ok) {
+          setReadyFiles((prev) => {
+            if (!prev[id]) return prev;
+            const copy = { ...prev };
+            delete copy[id];
+            return copy;
+          });
+          void syncServerJobs();
+          setSavingStates((prev) => ({
+            ...prev,
+            [id]: {
+              status: 'error',
+              progress: 0,
+              error: '保存ファイルが期限切れまたは削除されています。「再キュー」から再取得してください。',
+            },
+          }));
+          return;
+        }
+
+        const headerLen = Number.parseInt(headRes.headers.get('content-length') ?? '0', 10);
+        const totalSize = Number.isFinite(headerLen) && headerLen > 0 ? headerLen : readyFile.sizeBytes;
+        if (!totalSize || totalSize <= 0) {
+          throw new Error('ファイルサイズを取得できませんでした');
+        }
+
+        type PickerFn = (opts?: unknown) => Promise<{
+          createWritable: () => Promise<{
+            write: (data: Blob) => Promise<void>;
+            close: () => Promise<void>;
+            abort: () => Promise<void>;
+          }>;
+        }>;
+        const showPicker = (window as unknown as { showSaveFilePicker?: PickerFn }).showSaveFilePicker;
+        let writable: Awaited<ReturnType<Awaited<ReturnType<PickerFn>>['createWritable']>> | null = null;
+
+        if (typeof showPicker === 'function' && window.self === window.top) {
+          try {
+            const handle = await showPicker({
+              suggestedName: readyFile.filename,
+              types: [{ description: 'MP4 Video', accept: { 'video/mp4': ['.mp4'] } }],
+            });
+            writable = await handle.createWritable();
+          } catch (pickerErr) {
+            if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
+              setSavingStates((prev) => {
+                const copy = { ...prev };
+                delete copy[id];
+                return copy;
+              });
+              return;
+            }
+            writable = null;
+          }
+        }
+
+        const maxBlobBytes = isAppleMobileBrowser()
+          ? 550 * 1024 * 1024
+          : 1500 * 1024 * 1024;
+        if (!writable && totalSize > maxBlobBytes) {
+          setSavingStates((prev) => ({
+            ...prev,
+            [id]: {
+              status: 'error',
+              progress: 0,
+              error: 'ファイルサイズが大きいため、右側の「別タブ保存」から直接保存してください。',
+            },
+          }));
+          return;
+        }
+
+        const chunks: Blob[] = [];
+        let offset = 0;
+
+        try {
+          while (offset < totalSize) {
+            const end = Math.min(offset + SAVE_CHUNK_BYTES - 1, totalSize - 1);
+            const chunkRes = await fetch(readyFile.fileUrl, {
+              headers: { Range: `bytes=${offset}-${end}` },
+            });
+            if (!chunkRes.ok) {
+              throw new Error(`データ取得エラー (HTTP ${chunkRes.status})`);
+            }
+            const chunkBlob = await chunkRes.blob();
+            if (chunkBlob.size === 0) {
+              throw new Error('空のデータチャンクを受信しました');
+            }
+
+            if (writable) {
+              await writable.write(chunkBlob);
+            } else {
+              chunks.push(chunkBlob);
+            }
+
+            offset += chunkBlob.size;
+            const pct = Math.min(99, Math.round((offset / totalSize) * 100));
+            setSavingStates((prev) => ({
+              ...prev,
+              [id]: { status: 'saving', progress: pct },
+            }));
+          }
+
+          if (writable) {
+            await writable.close();
+            setSavingStates((prev) => ({
+              ...prev,
+              [id]: { status: 'done', progress: 100 },
+            }));
+            return;
+          }
+        } catch (streamErr) {
+          if (writable) {
+            await writable.abort().catch(() => {});
+          }
+          throw streamErr;
+        }
+
+        const fullBlob = new Blob(chunks, { type: 'video/mp4' });
+        chunks.length = 0;
+        const blobUrl = URL.createObjectURL(fullBlob);
+        blobUrlsRef.current[id] = blobUrl;
+
+        setSavingStates((prev) => ({
+          ...prev,
+          [id]: { status: 'ready', progress: 100, blobUrl },
+        }));
+
+        triggerBlobDownload(blobUrl, readyFile.filename);
+      } catch (err) {
+        setSavingStates((prev) => ({
+          ...prev,
+          [id]: {
+            status: 'error',
+            progress: 0,
+            error: err instanceof Error ? err.message : 'ファイルの保存に失敗しました',
+          },
+        }));
+      }
+    },
+    [syncServerJobs],
+  );
 
   const activeItem =
     queue.find(
@@ -393,6 +638,7 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
     queuedItems,
     history,
     readyFiles,
+    savingStates,
     latestReadyHistoryItem,
     latestReadyFile,
     enqueueDownload,
@@ -401,5 +647,6 @@ export function useDownloadManager(buildHeaders: () => Record<string, string>) {
     removeHistoryItem,
     clearHistory,
     dismissLatestReady,
+    saveReadyFile,
   };
 }

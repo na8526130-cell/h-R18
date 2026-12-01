@@ -108,13 +108,18 @@ def fetch_keepalive(
     timeout: float = 15.0,
     max_bytes: int = 20 * 1024 * 1024,
     max_redirects: int = 4,
-) -> tuple[bool, int, str, dict[str, str], bytes, str]:
+    method: str = "GET",
+    body: str | None = None,
+) -> tuple[bool, int, str, dict[str, str], bytes, str, str]:
     current_url = raw_url
+    req_method = "POST" if str(method).upper() == "POST" else "GET"
+    req_body = body.encode("utf-8") if (body and req_method == "POST") else None
     safe_headers = {
         str(k): str(v)
         for k, v in headers.items()
         if isinstance(k, str) and isinstance(v, str)
     }
+    collected_cookies: list[str] = []
 
     for _ in range(max_redirects + 1):
         parsed = validate_url(current_url)
@@ -129,30 +134,39 @@ def fetch_keepalive(
         for attempt in range(2):
             conn = _acquire_conn(scheme, host, port, timeout)
             try:
-                conn.request("GET", path, headers=safe_headers)
+                conn.request(req_method, path, body=req_body, headers=safe_headers)
                 resp = conn.getresponse()
                 raw = resp.read(max_bytes + 1)
-                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                hdr_list = resp.getheaders()
+                resp_headers = {k.lower(): v for k, v in hdr_list}
+                for hk, hv in hdr_list:
+                    if hk.lower() == "set-cookie":
+                        pair = hv.split(";", 1)[0].strip()
+                        if pair and pair not in collected_cookies:
+                            collected_cookies.append(pair)
                 status = resp.status
 
                 if len(raw) > max_bytes:
                     conn.close()
-                    return False, 413, current_url, resp_headers, b"", "Response exceeds size limit"
+                    return False, 413, current_url, resp_headers, b"", "Response exceeds size limit", "; ".join(collected_cookies)
 
                 if resp_headers.get("connection", "").lower() == "close":
                     conn.close()
                 else:
                     _release_conn(scheme, host, port, conn)
 
-                if status in (301, 302, 303, 307, 308):
+                if max_redirects > 0 and status in (301, 302, 303, 307, 308):
                     loc = resp_headers.get("location", "")
                     if loc:
                         current_url = urllib.parse.urljoin(current_url, loc)
+                        if status in (301, 302, 303):
+                            req_method = "GET"
+                            req_body = None
                         break
 
                 ok = 200 <= status < 300
                 err_msg = "" if ok else f"HTTP {status}"
-                return ok, status, current_url, resp_headers, raw, err_msg
+                return ok, status, current_url, resp_headers, raw, err_msg, "; ".join(collected_cookies)
             except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
                 last_err = str(exc)
                 try:
@@ -162,11 +176,11 @@ def fetch_keepalive(
                 # Retry once on stale pooled connection
                 if attempt == 0:
                     continue
-                return False, 502, current_url, {}, b"", last_err
+                return False, 502, current_url, {}, b"", last_err, "; ".join(collected_cookies)
         else:
             continue
 
-    return False, 502, current_url, {}, b"", "Too many redirects"
+    return False, 502, current_url, {}, b"", "Too many redirects", "; ".join(collected_cookies)
 
 
 def run_daemon() -> None:
@@ -204,9 +218,18 @@ def run_daemon() -> None:
                 headers = payload.get("headers") or {}
                 timeout = min(float(payload.get("timeout") or 15), 30.0)
                 max_bytes = min(int(payload.get("maxBytes") or 20 * 1024 * 1024), 25 * 1024 * 1024)
+                method = str(payload.get("method") or "GET")
+                req_body = payload.get("body")
+                max_redirects = int(payload.get("maxRedirects") if payload.get("maxRedirects") is not None else 4)
 
-                ok, status, final_url, resp_headers, raw, err_msg = fetch_keepalive(
-                    url, headers, timeout=timeout, max_bytes=max_bytes
+                ok, status, final_url, resp_headers, raw, err_msg, set_cookie = fetch_keepalive(
+                    url,
+                    headers,
+                    timeout=timeout,
+                    max_bytes=max_bytes,
+                    max_redirects=max(0, min(max_redirects, 8)),
+                    method=method,
+                    body=str(req_body) if req_body is not None else None,
                 )
 
                 self.send_response(200)
@@ -222,6 +245,8 @@ def run_daemon() -> None:
                     self.send_header("X-Upstream-Accept-Ranges", resp_headers["accept-ranges"])
                 if resp_headers.get("cf-mitigated"):
                     self.send_header("X-Upstream-Cf-Mitigated", resp_headers["cf-mitigated"])
+                if set_cookie:
+                    self.send_header("X-Upstream-Set-Cookie", set_cookie[:1024])
                 if err_msg:
                     self.send_header("X-Bridge-Error", err_msg[:300])
                 self.end_headers()
@@ -250,9 +275,18 @@ def run_oneshot() -> None:
         headers = payload.get("headers") or {}
         timeout = min(float(payload.get("timeout") or 15), 30.0)
         max_bytes = min(int(payload.get("maxBytes") or 16 * 1024 * 1024), 25 * 1024 * 1024)
+        method = str(payload.get("method") or "GET")
+        req_body = payload.get("body")
+        max_redirects = int(payload.get("maxRedirects") if payload.get("maxRedirects") is not None else 4)
 
-        ok, status, final_url, resp_headers, raw, err_msg = fetch_keepalive(
-            url, headers, timeout=timeout, max_bytes=max_bytes
+        ok, status, final_url, resp_headers, raw, err_msg, set_cookie = fetch_keepalive(
+            url,
+            headers,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            max_redirects=max(0, min(max_redirects, 8)),
+            method=method,
+            body=str(req_body) if req_body is not None else None,
         )
         print(
             json.dumps(
@@ -264,6 +298,7 @@ def run_oneshot() -> None:
                     "contentRange": resp_headers.get("content-range", ""),
                     "acceptRanges": resp_headers.get("accept-ranges", ""),
                     "cfMitigated": resp_headers.get("cf-mitigated", ""),
+                    "setCookie": set_cookie,
                     "bodyBase64": base64.b64encode(raw).decode("ascii"),
                     "error": err_msg,
                 }

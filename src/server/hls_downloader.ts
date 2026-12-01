@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import type { Response } from 'express';
 import muxjs from 'mux.js';
 import { bridgeFetchBinary, DEFAULT_USER_AGENT } from './fetcher.ts';
-import { validateExternalUrl } from './security.ts';
+import { stripDisguisedPngHeader } from './missav_resolver.ts';
+import { isSafeHttpUrl, validateExternalUrl } from './security.ts';
 
 export interface ParsedHlsVariant {
   label: string;
@@ -216,19 +217,75 @@ export async function streamHlsDownload(options: {
   m3u8Url: string;
   format: 'mp4' | 'ts';
   userAgent?: string;
+  explicitReferer?: string;
   res: Response;
   isAborted: () => boolean;
 }): Promise<void> {
   const ua = options.userAgent?.trim() || DEFAULT_USER_AGENT;
-  const reqHeaders = {
+  const validated = await validateExternalUrl(options.m3u8Url);
+  let targetUrl = validated.toString();
+
+  const reqHeaders: Record<string, string> = {
     'User-Agent': ua,
-    Referer: 'https://njavtv.com/',
-    Origin: 'https://njavtv.com',
     Accept: '*/*',
   };
 
-  const validated = await validateExternalUrl(options.m3u8Url);
-  let targetUrl = validated.toString();
+  let explicitRefApplied = false;
+  if (options.explicitReferer && options.explicitReferer.trim() && isSafeHttpUrl(options.explicitReferer.trim())) {
+    try {
+      const refUrl = new URL(options.explicitReferer.trim());
+      if (refUrl.protocol === 'https:' || refUrl.protocol === 'http:') {
+        reqHeaders.Referer = refUrl.toString();
+        reqHeaders.Origin = refUrl.origin;
+        explicitRefApplied = true;
+      }
+    } catch {
+      // ignore invalid explicitReferer
+    }
+  }
+
+  if (!explicitRefApplied) {
+    const targetHost = validated.hostname.toLowerCase();
+    if (
+      targetHost.includes('surrit.com') ||
+      targetHost.includes('nineyu.com') ||
+      targetHost.includes('njavtv.com')
+    ) {
+      reqHeaders.Referer = 'https://njavtv.com/';
+      reqHeaders.Origin = 'https://njavtv.com';
+    } else if (targetHost.includes('missav')) {
+      reqHeaders.Referer = 'https://missav.ws/';
+      reqHeaders.Origin = 'https://missav.ws';
+    } else if (
+      targetHost.includes('f4splay') ||
+      targetHost.includes('f4stream') ||
+      targetHost.includes('f4jav') ||
+      targetHost.includes('.f4s.') ||
+      targetHost.endsWith('.f4s.top') ||
+      targetHost === 'f4s.top'
+    ) {
+      reqHeaders.Referer = 'https://f4jav.xyz/';
+      reqHeaders.Origin = 'https://f4jav.xyz';
+    } else if (
+      targetHost.includes('earnvid') ||
+      targetHost.includes('streamhg')
+    ) {
+      reqHeaders.Referer = `https://${targetHost}/`;
+      reqHeaders.Origin = `https://${targetHost}`;
+    } else if (
+      targetHost.includes('sadie-shop') ||
+      targetHost.includes('skylar-shop') ||
+      targetHost.includes('wildfreespirit') ||
+      targetHost.includes('deepfreespace') ||
+      targetHost.includes('parker-shop') ||
+      targetHost.includes('hannah-store') ||
+      targetHost.includes('strongtrueheart') ||
+      /\/oo\d+\//i.test(targetUrl)
+    ) {
+      reqHeaders.Referer = 'https://sadie-shop.site/';
+      reqHeaders.Origin = 'https://sadie-shop.site';
+    }
+  }
 
   // 1. Fetch playlist (resolve master -> highest quality variant if needed)
   let playlistRes = await bridgeFetchBinary(targetUrl, reqHeaders, {
@@ -272,7 +329,7 @@ export async function streamHlsDownload(options: {
       throw new Error(`セグメント取得失敗 (${seg.sequence}): HTTP ${segRes.status}`);
     }
 
-    let data = segRes.buffer;
+    let data = stripDisguisedPngHeader(segRes.buffer).buffer;
     if (seg.key) {
       let keyBuf = keyCache.get(seg.key.uri);
       if (!keyBuf) {
@@ -289,6 +346,7 @@ export async function streamHlsDownload(options: {
       const iv = seg.key.iv ?? sequenceToIv(seg.sequence);
       const decipher = crypto.createDecipheriv('aes-128-cbc', keyBuf, iv);
       data = Buffer.concat([decipher.update(data), decipher.final()]);
+      data = stripDisguisedPngHeader(data).buffer;
     }
     return data;
   };

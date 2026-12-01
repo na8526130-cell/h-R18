@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: mist-learning-portal
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22.22.0
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: APP_PASSWORD_HASH
+        sync: false
+      - key: FLARESOLVERR_URL
+        sync: false

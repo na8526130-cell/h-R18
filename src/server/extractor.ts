@@ -1,52 +1,20 @@
 import * as cheerio from 'cheerio';
+import type {
+  ExtractedStream,
+  ExtractedVideoDetail,
+  GenreItem,
+  PaginationInfo,
+  VideoCardItem,
+} from '../types.ts';
 import { isSafeHttpUrl } from './security.ts';
 
-export interface GenreItem {
-  slug: string;
-  name: string;
-  count?: string;
-  url: string;
-}
-
-export interface VideoCardItem {
-  slug: string;
-  code: string;
-  title: string;
-  thumbnail: string;
-  duration: string;
-  url: string;
-  badge?: string;
-}
-
-export interface PaginationInfo {
-  currentPage: number;
-  hasNext: boolean;
-  hasPrev: boolean;
-  totalPages?: number;
-}
-
-export interface ExtractedStream {
-  label: string;
-  quality: string;
-  url: string;
-  type: 'hls' | 'mp4';
-  sourceType: 'master' | 'variant' | 'direct';
-}
-
-export interface ExtractedVideoDetail {
-  slug: string;
-  code: string;
-  title: string;
-  poster: string;
-  duration: string;
-  releaseDate: string;
-  actresses: string[];
-  genres: GenreItem[];
-  maker: string;
-  description: string;
-  sourceUrl: string;
-  streams: ExtractedStream[];
-}
+export type {
+  ExtractedStream,
+  ExtractedVideoDetail,
+  GenreItem,
+  PaginationInfo,
+  VideoCardItem,
+};
 
 function unescapePackedString(raw: string, quote: string): string {
   let out = '';
@@ -188,7 +156,10 @@ function extractCodeFromSlug(slug: string, title = ''): string {
   return clean.toUpperCase();
 }
 
-export function parseGenresFromHtml(html: string): GenreItem[] {
+export function parseGenresFromHtml(
+  html: string,
+  baseOrigin = 'https://njavtv.com',
+): GenreItem[] {
   const $ = cheerio.load(html);
   const genreMap = new Map<string, GenreItem>();
 
@@ -203,7 +174,7 @@ export function parseGenresFromHtml(html: string): GenreItem[] {
     const rawText = $(el).text().replace(/\s+/g, ' ').trim();
     if (!rawText) return;
 
-    // Handle separate count link on njavtv.com: e.g. "294366 ビデオ"
+    // Handle separate count link on njavtv.com / missav: e.g. "294366 ビデオ"
     const countOnlyMatch = rawText.match(/^([\d,]+)\s*(?:ビデオ|videos?|本)?$/i);
     if (countOnlyMatch) {
       const existing = genreMap.get(slug);
@@ -241,14 +212,13 @@ export function parseGenresFromHtml(html: string): GenreItem[] {
         slug,
         name,
         count,
-        url: normalizeUrl(href),
+        url: normalizeUrl(href, baseOrigin),
       });
     } else if (count && !existing.count) {
       existing.count = count;
     }
   });
 
-  // Prefer genres with video counts first (or sort nicely keeping order)
   return Array.from(genreMap.values());
 }
 
@@ -278,7 +248,11 @@ const RESERVED_SLUGS = new Set([
   'cn',
 ]);
 
-export function parseVideosFromHtml(html: string, currentPage = 1): {
+export function parseVideosFromHtml(
+  html: string,
+  currentPage = 1,
+  baseOrigin = 'https://njavtv.com',
+): {
   videos: VideoCardItem[];
   pagination: PaginationInfo;
 } {
@@ -305,7 +279,7 @@ export function parseVideosFromHtml(html: string, currentPage = 1): {
       $img.attr('data-original') ||
       $img.attr('src') ||
       '';
-    const thumbnail = normalizeUrl(rawThumb);
+    const thumbnail = normalizeUrl(rawThumb, baseOrigin);
     const validThumb = thumbnail && isSafeHttpUrl(thumbnail) ? thumbnail : '';
 
     let title =
@@ -340,7 +314,7 @@ export function parseVideosFromHtml(html: string, currentPage = 1): {
       title,
       thumbnail: validThumb,
       duration,
-      url: normalizeUrl(href),
+      url: normalizeUrl(href, baseOrigin),
       badge,
     });
   });
@@ -366,7 +340,7 @@ export function parseVideosFromHtml(html: string, currentPage = 1): {
         $img.attr('data-original') ||
         $img.attr('src') ||
         '';
-      const thumbnail = normalizeUrl(rawThumb);
+      const thumbnail = normalizeUrl(rawThumb, baseOrigin);
       if (!thumbnail || !isSafeHttpUrl(thumbnail)) return;
 
       seenSlugs.add(slug);
@@ -387,7 +361,7 @@ export function parseVideosFromHtml(html: string, currentPage = 1): {
         title,
         thumbnail,
         duration: durMatch ? durMatch[1] : '',
-        url: normalizeUrl(href),
+        url: normalizeUrl(href, baseOrigin),
       });
     });
   }
@@ -429,6 +403,13 @@ export function extractStreamsFromHtml(
   html: string,
   sourceUrl = 'https://njavtv.com/',
 ): ExtractedVideoDetail {
+  let baseOrigin = 'https://njavtv.com';
+  try {
+    baseOrigin = new URL(sourceUrl).origin;
+  } catch {
+    // Keep default baseOrigin
+  }
+
   const $ = cheerio.load(html);
   const unpackedBlocks = unpackDeanEdwards(html);
   const combinedCorpus = [html, ...unpackedBlocks].join('\n');
@@ -441,7 +422,7 @@ export function extractStreamsFromHtml(
   let m: RegExpExecArray | null;
   while ((m = namedVarRegex.exec(combinedCorpus)) !== null) {
     const varName = m[1];
-    const url = normalizeUrl(m[2].replace(/\\\//g, '/'));
+    const url = normalizeUrl(m[2].replace(/\\\//g, '/'), baseOrigin);
     if (!isSafeHttpUrl(url)) continue;
     const { label, quality } = guessQualityLabel(url, varName);
     if (!streamMap.has(url)) {
@@ -478,7 +459,7 @@ export function extractStreamsFromHtml(
     }
   }
 
-  // 3. surrit.com / nineyu.com UUID reconstruction if split across unpacked tokens
+  // 3. surrit.com / nineyu.com UUID reconstruction (unpacked tokens + missAV_api reversed split fallback)
   const surritUuidRegex =
     /(?:surrit\.com|nineyu\.com)[\/\\'"]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
   while ((m = surritUuidRegex.exec(combinedCorpus)) !== null) {
@@ -495,15 +476,44 @@ export function extractStreamsFromHtml(
     }
   }
 
+  if (streamMap.size === 0) {
+    const reversedMatch = html.match(/'m3u8(.*?)video/);
+    if (reversedMatch) {
+      const parts = reversedMatch[1].split('|').reverse();
+      if (parts.length >= 9 && parts[1] && parts[2] && parts[3]) {
+        const reconstructed = `${parts[1]}://${parts[2]}.${parts[3]}/${parts[4]}-${parts[5]}-${parts[6]}-${parts[7]}-${parts[8]}/playlist.m3u8`;
+        if (isSafeHttpUrl(reconstructed)) {
+          streamMap.set(reconstructed, {
+            label: '自動 (Master Playlist)',
+            quality: 'auto',
+            url: reconstructed,
+            type: 'hls',
+            sourceType: 'master',
+          });
+        }
+      }
+    }
+  }
+
   const ogTitle = $('meta[property="og:title"]').attr('content')?.trim() ?? '';
+  const twitterTitle = $('meta[property="twitter:title"]').attr('content')?.trim() ?? '';
   const h1Title = $('h1').first().text().trim();
-  const title = (h1Title || ogTitle || $('title').text().trim() || 'Extracted Stream')
-    .replace(/\s*-\s*njavtv.*$/i, '')
+  const title = (
+    h1Title ||
+    ogTitle ||
+    twitterTitle ||
+    $('title').text().trim() ||
+    'Extracted Stream'
+  )
+    .replace(/\s*[-|]\s*(?:njavtv|missav).*$/i, '')
     .trim();
 
   const ogImage = $('meta[property="og:image"]').attr('content')?.trim() ?? '';
-  const videoPoster = $('video').attr('poster')?.trim() ?? '';
-  const posterCandidate = normalizeUrl(videoPoster || ogImage);
+  const videoPoster =
+    $('video').attr('poster')?.trim() ||
+    $('video').attr('data-poster')?.trim() ||
+    '';
+  const posterCandidate = normalizeUrl(videoPoster || ogImage, baseOrigin);
   const poster = isSafeHttpUrl(posterCandidate) ? posterCandidate : '';
 
   const description = $('meta[name="description"]').attr('content')?.trim() ?? '';
@@ -522,15 +532,15 @@ export function extractStreamsFromHtml(
   let maker = '';
   let duration = '';
 
-  $('a[href*="/genres/"]').each((_i, el) => {
+  $('a[href*="/genres/"], a[href*="/tags/"]').each((_i, el) => {
     const href = $(el).attr('href') ?? '';
-    const gm = href.match(/\/genres\/([^/?#]+)/);
+    const gm = href.match(/\/(?:genres|tags)\/([^/?#]+)/);
     const name = $(el).text().trim();
     if (gm && name && !genres.some((g) => g.slug === gm[1])) {
       genres.push({
         slug: decodeURIComponent(gm[1]),
         name,
-        url: normalizeUrl(href),
+        url: normalizeUrl(href, baseOrigin),
       });
     }
   });
@@ -547,12 +557,31 @@ export function extractStreamsFromHtml(
     maker = makerEl.text().trim();
   }
 
+  const metaRelease =
+    $('meta[property="og:video:release_date"]').attr('content')?.trim() ||
+    $('time').first().attr('datetime')?.split('T')[0]?.trim() ||
+    '';
   const bodyText = $('body').text();
   const dateMatch = bodyText.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
-  if (dateMatch) releaseDate = dateMatch[1];
+  releaseDate = metaRelease || (dateMatch ? dateMatch[1] : '');
 
-  const durMatch = bodyText.match(/\b(\d{1,2}:\d{2}:\d{2})\b/);
-  if (durMatch) duration = durMatch[1];
+  const metaDurRaw =
+    $('meta[property="og:video:duration"]').attr('content')?.trim() ||
+    $('.plyr__time--duration').first().text().trim() ||
+    $('input[data-plyr="seek"]').attr('aria-valuemax')?.trim() ||
+    '';
+  if (metaDurRaw && /^\d+$/.test(metaDurRaw)) {
+    const totalSec = Number.parseInt(metaDurRaw, 10);
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    duration = `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  } else if (metaDurRaw) {
+    duration = metaDurRaw;
+  } else {
+    const durMatch = bodyText.match(/\b(\d{1,2}:\d{2}:\d{2})\b/);
+    if (durMatch) duration = durMatch[1];
+  }
 
   const qualityOrder = new Map<string, number>([
     ['auto', 0],
